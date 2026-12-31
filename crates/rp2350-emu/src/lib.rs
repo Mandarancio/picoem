@@ -158,7 +158,7 @@ pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
 pub use picoem_common::{Clock, PacerSnapshot, PacerStats};
-pub use picoem_common::{I2cDevice, PinState, PwmWave};
+pub use picoem_common::{I2cDevice, PinState, PwmWave, UartFrame};
 
 /// The boot ROM of the chip, under BSD 3; see `NOTICE`.
 pub const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2350/bootrom-combined.bin");
@@ -598,6 +598,23 @@ impl Emulator {
     /// A byte for UART `n`; `false` if it has no room, or is off.
     pub fn uart_receive(&mut self, n: usize, byte: u8) -> bool {
         self.bus.uart[n].receive(byte)
+    }
+
+    /// The bytes whose start bit has left UART `n` since the last call, once
+    /// [`Self::uart_listen`] was called.
+    pub fn uart_take_begun(&mut self, n: usize) -> Vec<u8> {
+        self.bus.uart[n].take_begun()
+    }
+
+    /// How UART `n` puts a byte on the wire.
+    pub fn uart_frame(&self, n: usize) -> UartFrame {
+        self.bus.uart[n].frame()
+    }
+
+    /// The pins that UART `n` sends on, and those that it hears; bit `n` is
+    /// GPIO `n`. [`Self::pins`] has only the level at rest of the first.
+    pub fn uart_pins(&self, n: usize) -> (u64, u64) {
+        self.bus.io_bank0.uart_pins(n)
     }
 
     /// Bytes on the wire to the RX pin of UART `n`: they come at the baud

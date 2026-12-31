@@ -69,7 +69,7 @@
 
 use std::collections::VecDeque;
 
-use picoem_common::clocks::ClockTree;
+use picoem_common::{UartFrame, clocks::ClockTree};
 
 /// Offset: `UARTDR` — data register (byte side-effect: FIFO push/pop).
 pub const UARTDR: u32 = 0x000;
@@ -198,6 +198,10 @@ pub struct UartRegs {
     tx_wire_log: VecDeque<u8>,
     /// What has left the TX pin, if the host listens ([`Self::listen`]).
     heard: Option<Vec<u8>>,
+    /// The bytes that have begun to leave it, for a host that listens.
+    begun: Vec<u8>,
+    /// The one at the head of the TX FIFO is among them.
+    is_begun: bool,
     /// What is on its way to the RX pin ([`Self::arrive`]).
     line: VecDeque<u8>,
     /// sysclk cycles since the last byte from there.
@@ -230,6 +234,8 @@ impl UartRegs {
             nvic_irq,
             tx_wire_log: VecDeque::new(),
             heard: None,
+            begun: Vec::new(),
+            is_begun: false,
             line: VecDeque::new(),
             line_cycles: 0,
             rx_quiet: 0,
@@ -253,6 +259,26 @@ impl UartRegs {
     /// The bytes sent since the last call.
     pub fn take_heard(&mut self) -> Vec<u8> {
         self.heard.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The bytes whose start bit has gone out since the last call, for a host
+    /// that listens. [`Self::take_heard`] has them once they are through.
+    pub fn take_begun(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.begun)
+    }
+
+    /// How a byte looks on the wire, by `UARTLCR_H`. The word length of the
+    /// reset, 5 bits, counts as 8: it is what a UART has that was never set up.
+    pub fn frame(&self) -> UartFrame {
+        let is = |bit: u32| self.lcr_h >> bit & 1 != 0;
+        UartFrame {
+            data: match self.lcr_h >> 5 & 3 {
+                0 => 8,
+                longer => 5 + longer as u8,
+            },
+            even: is(1).then(|| is(2)),
+            stops: 1 + u8::from(is(3)),
+        }
     }
 
     /// A byte arrives at the RX pin. `false`: the FIFO is full, or the UART
@@ -468,7 +494,7 @@ impl UartRegs {
         }
         // 10 bits/byte (8 data + 1 start + 1 stop).
         // sysclks_per_byte = sys_hz * 10 / baud.
-        (sys.saturating_mul(10) / baud).max(1)
+        (sys.saturating_mul(self.frame().bits().into()) / baud).max(1)
     }
 
     // -------------------------------------------------------------------
@@ -689,6 +715,14 @@ impl UartRegs {
         }
     }
 
+    /// The byte at the head of the TX FIFO starts to leave.
+    fn begin(&mut self) {
+        if let Some(byte) = self.tx_fifo.front().filter(|_| self.heard.is_some() && !self.is_begun) {
+            self.begun.push(*byte);
+            self.is_begun = true;
+        }
+    }
+
     /// Advance the UART by `cycles` system-clock cycles. The baud-rate
     /// model pops one byte from the TX FIFO every `sysclks_per_byte`
     /// cycles; level-crossings below `UARTIFLS.TXIFLSEL` latch TXIS.
@@ -699,11 +733,14 @@ impl UartRegs {
         if cycles == 0 || !self.is_tx_enabled() || self.tx_fifo.is_empty() {
             return;
         }
+        self.begin();
         let sysclks_per_byte = self.sysclks_per_byte(clock_tree);
         self.tx_cycle_accum = self.tx_cycle_accum.saturating_add(cycles as u64);
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
+            self.is_begun = false;
+            self.begin();
             if let Some(heard) = &mut self.heard {
                 heard.push(byte);
             }
@@ -735,6 +772,24 @@ mod tests {
             peri_clk_hz: peri,
             ref_clk_hz: SYS_HZ,
         }
+    }
+
+    #[test]
+    fn a_byte_is_told_when_it_begins_and_when_it_is_through() {
+        let (mut u, tree, mut irqs) = (UartRegs::new(UART0_IRQ), tree(SYS_HZ), 0);
+        u.listen();
+        u.cr = UARTCR_UARTEN | UARTCR_TXE;
+        // 8 bits, even parity, 2 stop bits.
+        u.lcr_h = UARTLCR_H_FEN | 3 << 5 | 0b1110;
+        u.ibrd = 81;
+        let frame = UartFrame { data: 8, even: Some(true), stops: 2 };
+        assert_eq!((u.frame(), u.frame().bits()), (frame, 12));
+        u.push_tx(1, &mut irqs);
+        u.push_tx(2, &mut irqs);
+        u.tick(64, &tree, &mut irqs);
+        assert_eq!((u.take_begun(), u.take_heard()), (vec![1], vec![]));
+        u.tick(u.sysclks_per_byte(&tree) as u32, &tree, &mut irqs);
+        assert_eq!((u.take_begun(), u.take_heard()), (vec![2], vec![1]));
     }
 
     // --- reset / defaults ---------------------------------------------

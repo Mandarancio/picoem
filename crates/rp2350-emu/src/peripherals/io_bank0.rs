@@ -122,6 +122,13 @@ impl IoBank0Regs {
         self.functions[FUNC_UART] & TX | self.functions[FUNC_UART_AUX] & TX << 2
     }
 
+    /// The pins that UART `n` sends on, and those that it hears.
+    pub(crate) fn uart_pins(&self, n: usize) -> (u64, u64) {
+        let (tx, rx) = picoem_common::uart_pins(n, self.functions[FUNC_UART]);
+        let (more, also) = picoem_common::uart_pins(n, self.functions[FUNC_UART_AUX] >> 2);
+        (tx | more << 2, rx | also << 2)
+    }
+
     // `sources` are the functions from PWM on: PWM, SIO and the PIO blocks.
     // Function selection affects the driver. All peripherals can sample the input.
     pub(crate) fn sample(

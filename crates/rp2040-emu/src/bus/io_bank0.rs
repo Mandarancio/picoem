@@ -154,6 +154,11 @@ impl IoBank0 {
         self.functions[FUNC_UART] & UART_TX
     }
 
+    /// The pins that UART `n` sends on, and those that it hears.
+    pub(crate) fn uart_pins(&self, n: usize) -> (u64, u64) {
+        picoem_common::uart_pins(n, self.functions[FUNC_UART].into())
+    }
+
     /// The pins have these levels now. Gives them as the peripherals see them.
     pub(crate) fn see(&mut self, input: u32) -> u32 {
         self.input = input;
