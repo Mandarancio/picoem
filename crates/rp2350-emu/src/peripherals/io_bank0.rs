@@ -9,7 +9,9 @@ const GPIO_STATUS_OFFSET: u32 = 0;
 const GPIO_CTRL_OFFSET: u32 = 4;
 const GPIO_CTRL_MASK: u32 = 0x3003_f01f;
 const FUNC_NULL: u32 = 31;
+const FUNC_SPI: usize = 1;
 const FUNC_UART: usize = 2;
+const FUNC_I2C: usize = 3;
 const FUNC_PWM: usize = 4;
 const FUNC_XIP_CS1: usize = 9;
 const FUNC_UART_AUX: usize = 11;
@@ -120,6 +122,16 @@ impl IoBank0Regs {
     pub(crate) fn uart_tx(&self) -> u64 {
         const TX: u64 = 0x1111_1111_1111;
         self.functions[FUNC_UART] & TX | self.functions[FUNC_UART_AUX] & TX << 2
+    }
+
+    /// The pins of SPI `n`.
+    pub(crate) fn spi_pins(&self, n: usize) -> picoem_common::SpiPins {
+        picoem_common::spi_pins(n, self.functions[FUNC_SPI])
+    }
+
+    /// The data and the clock pins of I2C `n`.
+    pub(crate) fn i2c_pins(&self, n: usize) -> (u64, u64) {
+        picoem_common::i2c_pins(n, self.functions[FUNC_I2C])
     }
 
     /// The pins that UART `n` sends on, and those that it hears.

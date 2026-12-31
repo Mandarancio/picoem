@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 
-use picoem_common::{I2cDevice, clocks::ClockTree};
+use picoem_common::{I2cDevice, I2cOrder, I2cReply, clocks::ClockTree};
 
 use crate::dreq::{DREQ_I2C0_RX, DREQ_I2C0_TX};
 use crate::irq::IRQ_I2C0_IRQ;
@@ -64,6 +64,8 @@ pub const IC_FS_SPKLEN: u32 = 0xA0;
 
 // --- IC_CON bits ------------------------------------------------------
 const IC_CON_MASTER_MODE: u32 = 1 << 0;
+/// TX_EMPTY waits until the byte is through.
+const IC_CON_TX_EMPTY_CTRL: u32 = 1 << 8;
 #[allow(dead_code)]
 const IC_CON_SPEED_MASK: u32 = 0b11 << 1;
 const IC_CON_10BIT_ADDR_MASTER: u32 = 1 << 4;
@@ -136,6 +138,10 @@ pub struct I2cRegs {
     transfer: Option<bool>,
     /// Whoever is on the bus.
     device: Option<Box<dyn I2cDevice>>,
+    /// The host has the wires: see [`Self::order`].
+    wired: bool,
+    /// What it has taken and not told the end of.
+    order: Option<I2cOrder>,
 }
 
 impl I2cRegs {
@@ -169,6 +175,8 @@ impl I2cRegs {
             activity: false,
             transfer: None,
             device: None,
+            wired: false,
+            order: None,
             nvic_irq,
             dreq_tx,
             dreq_rx,
@@ -180,8 +188,10 @@ impl I2cRegs {
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
         let device = self.device.take();
+        let wired = self.wired;
         *self = Self::new(irq, dtx, drx);
         self.device = device;
+        self.wired = wired;
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -198,7 +208,10 @@ impl I2cRegs {
 
     /// True iff FIFOs empty, no sticky interrupts, bus inactive.
     pub fn is_idle(&self) -> bool {
-        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.raw_intr_stat == 0
+        self.tx_fifo.is_empty()
+            && self.rx_fifo.is_empty()
+            && self.raw_intr_stat == 0
+            && self.order.is_none()
     }
 
     /// DREQ: TX FIFO has room and I2C is enabled.
@@ -250,6 +263,14 @@ impl I2cRegs {
         if !self.is_enabled() || self.raw_intr_stat & INT_TX_ABRT != 0 {
             // After an abort the TX FIFO takes nothing until CLR_TX_ABRT.
             return;
+        }
+        if self.wired {
+            if self.tx_fifo.len() < I2C_FIFO_DEPTH {
+                self.tx_fifo.push_back(cmd);
+            } else {
+                self.raw_intr_stat |= INT_TX_OVER;
+            }
+            return self.route_irq(irqs);
         }
         let is_read = (cmd & DATA_CMD_READ) != 0;
         if self.transfer != Some(is_read) || (cmd & DATA_CMD_RESTART) != 0 {
@@ -312,8 +333,89 @@ impl I2cRegs {
     /// `IC_RAW_INTR_STAT`. TX_EMPTY is no latch but the level of the FIFO,
     /// which a byte leaves at once here.
     fn raw(&self) -> u32 {
-        let empty = self.is_enabled() && self.tx_fifo.len() <= self.tx_tl as usize;
+        // With TX_EMPTY_CTRL the byte must be through as well.
+        let waits = self.order.is_some() && self.con & IC_CON_TX_EMPTY_CTRL != 0;
+        let empty = self.is_enabled() && self.tx_fifo.len() <= self.tx_tl as usize && !waits;
         self.raw_intr_stat | if empty { INT_TX_EMPTY } else { 0 }
+    }
+
+    /// From now on the host has the wires, and no device is asked.
+    pub(crate) fn wire(&mut self) {
+        self.wired = true;
+    }
+
+    /// The next byte for the wires, once the one before is through.
+    pub(crate) fn order(&mut self) -> Option<I2cOrder> {
+        if self.order.is_some() || !self.is_enabled() {
+            return None;
+        }
+        let cmd = self.tx_fifo.pop_front()?;
+        let read = cmd & DATA_CMD_READ != 0;
+        let starts = self.transfer != Some(read) || cmd & DATA_CMD_RESTART != 0;
+        if starts {
+            self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
+            if self.transfer.is_some() {
+                self.raw_intr_stat |= INT_RESTART_DET;
+            }
+        }
+        self.transfer = Some(read);
+        self.activity = true;
+        let stop = cmd & DATA_CMD_STOP != 0;
+        let is_more = |next: &u32| next & DATA_CMD_READ != 0 && next & DATA_CMD_RESTART == 0;
+        self.order = Some(I2cOrder {
+            start: starts.then_some((self.tar & 0x7F) as u8),
+            read,
+            byte: cmd as u8,
+            stop,
+            more: read && !stop && self.tx_fifo.front().is_none_or(is_more),
+        });
+        self.order
+    }
+
+    /// How that went, with its stop. Nothing if the firmware has switched the
+    /// controller off since.
+    pub(crate) fn done(&mut self, reply: I2cReply) {
+        let Some(order) = self.order.take().filter(|_| self.is_enabled()) else {
+            return;
+        };
+        let why = match reply {
+            I2cReply::Nobody => ABRT_7B_ADDR_NOACK,
+            I2cReply::Refused => ABRT_TXDATA_NOACK,
+            I2cReply::Taken | I2cReply::Byte(_) => 0,
+        };
+        if let I2cReply::Byte(byte) = reply {
+            if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+                self.rx_fifo.push_back(byte.into());
+            } else {
+                self.raw_intr_stat |= INT_RX_OVER;
+            }
+            if self.rx_fifo.len() > self.rx_tl as usize {
+                self.raw_intr_stat |= INT_RX_FULL;
+            }
+        }
+        if why != 0 {
+            self.tx_abrt_source |= why;
+            self.raw_intr_stat |= INT_TX_ABRT;
+            self.tx_fifo.clear();
+        }
+        if order.stop || why != 0 {
+            self.raw_intr_stat |= INT_STOP_DET;
+            self.activity = false;
+            self.transfer = None;
+        }
+    }
+
+    /// How many bits it puts on the wires in a second, 0 if it is off.
+    pub(crate) fn hz(&self, clock_tree: &ClockTree) -> u64 {
+        // Of the speeds only the standard one has counts of its own.
+        let (high, low) = match self.con >> 1 & 3 {
+            1 => (self.ss_scl_hcnt, self.ss_scl_lcnt),
+            _ => (self.fs_scl_hcnt, self.fs_scl_lcnt),
+        };
+        match self.is_enabled() {
+            true => u64::from(clock_tree.sys_clk_hz) / u64::from(high + low).max(1),
+            false => 0,
+        }
     }
 
     /// Who is on the bus. It stays there over a reset of the chip.
@@ -482,6 +584,7 @@ impl I2cRegs {
                     self.rx_fifo.clear();
                     self.activity = false;
                     self.transfer = None;
+                    self.order = None;
                 }
             }
             IC_SDA_HOLD => {
@@ -559,6 +662,36 @@ mod tests {
             ref_clk_hz: 12_000_000,
             peri_clk_hz: 150_000_000,
         }
+    }
+
+    #[test]
+    fn a_wired_controller_waits_for_the_host() {
+        let (mut i, mut irqs) = (I2cRegs::new(I2C0_IRQ, DREQ_I2C0_TX, DREQ_I2C0_RX), 0);
+        i.wire();
+        i.write32(IC_CON, i.con | IC_CON_TX_EMPTY_CTRL, 0, &mut irqs);
+        i.write32(IC_TAR, 0x48, 0, &mut irqs);
+        assert_eq!(i.order(), None);
+        i.write32(IC_ENABLE, 1, 0, &mut irqs);
+        // A register, and a byte from it.
+        i.write32(IC_DATA_CMD, 7, 0, &mut irqs);
+        i.write32(IC_DATA_CMD, DATA_CMD_READ | DATA_CMD_STOP, 0, &mut irqs);
+        let first = I2cOrder { start: Some(0x48), read: false, byte: 7, stop: false, more: false };
+        assert_eq!((i.order(), i.order()), (Some(first), None));
+        assert_eq!(i.read32(IC_RAW_INTR_STAT) & INT_TX_EMPTY, 0);
+        i.done(I2cReply::Taken);
+        let second = I2cOrder { start: Some(0x48), read: true, byte: 0, stop: true, more: false };
+        assert_eq!(i.order(), Some(second));
+        i.done(I2cReply::Byte(0x5A));
+        assert_ne!(i.read32(IC_RAW_INTR_STAT) & INT_TX_EMPTY, 0);
+        assert_ne!(i.read32(IC_RAW_INTR_STAT) & INT_STOP_DET, 0);
+        assert_eq!(i.read32(IC_DATA_CMD), 0x5A);
+        // Nobody there: what waits is dropped.
+        i.write32(IC_DATA_CMD, 1, 0, &mut irqs);
+        i.write32(IC_DATA_CMD, 2, 0, &mut irqs);
+        assert!(i.order().is_some());
+        i.done(I2cReply::Nobody);
+        assert_eq!(i.order(), None);
+        assert_eq!(i.read32(IC_TX_ABRT_SOURCE), ABRT_7B_ADDR_NOACK);
     }
 
     #[test]

@@ -14,7 +14,9 @@
 /// Number of GPIOs on RP2040 (IO_BANK0 block).
 pub(crate) const NUM_GPIOS: usize = 30;
 
+const FUNC_SPI: usize = 1;
 const FUNC_UART: usize = 2;
+const FUNC_I2C: usize = 3;
 const FUNC_PWM: usize = 4;
 const FUNC_NULL: usize = 31;
 /// The pins that a UART sends on: every fourth.
@@ -152,6 +154,16 @@ impl IoBank0 {
     /// The pins that a UART sends on. Only their level at rest is modelled.
     pub(crate) fn uart_tx(&self) -> u32 {
         self.functions[FUNC_UART] & UART_TX
+    }
+
+    /// The pins of SPI `n`.
+    pub(crate) fn spi_pins(&self, n: usize) -> picoem_common::SpiPins {
+        picoem_common::spi_pins(n, self.functions[FUNC_SPI].into())
+    }
+
+    /// The data and the clock pins of I2C `n`.
+    pub(crate) fn i2c_pins(&self, n: usize) -> (u64, u64) {
+        picoem_common::i2c_pins(n, self.functions[FUNC_I2C].into())
     }
 
     /// The pins that UART `n` sends on, and those that it hears.

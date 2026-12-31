@@ -2,7 +2,8 @@
 
 > This is the fork that [Circuitwright](https://github.com/Mandarancio/circuitwright) uses to run firmware on a
 > board that is still a drawing. Its branch `circuitwright` adds to upstream, `xrip/picoem`: PWM on the pins, what
-> the chip does with each pin (`pins`), devices on an I2C bus (`i2c_attach`), steps that skip the time in which both
+> the chip does with each pin (`pins`), devices on an I2C bus (`i2c_attach`), or all
+> transfers of I2C and SPI for a host that has the wires (`wire_buses`), steps that skip the time in which both
 > cores sleep (`step_to`), and on the RP2040 the interrupts of the pins and a UART that receives.
 
 Rust emulators with configurable cycle timing for the Raspberry Pi **RP2354 / RP2350** (dual Arm Cortex-M33 @ 150 MHz, 520 KB SRAM, FPU, coprocessors, PIO) and **RP2040** (dual Arm Cortex-M0+ @ 133 MHz, 264 KB SRAM, PIO).

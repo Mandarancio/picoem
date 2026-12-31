@@ -39,7 +39,7 @@
 
 use std::collections::VecDeque;
 
-use picoem_common::clocks::ClockTree;
+use picoem_common::{SpiFrame, clocks::ClockTree};
 
 use crate::dreq::{DREQ_SPI0_RX, DREQ_SPI0_TX};
 use crate::irq::IRQ_SPI0_IRQ;
@@ -130,6 +130,10 @@ pub struct SpiRegs {
     tx_fifo: VecDeque<u32>,
     rx_fifo: VecDeque<u32>,
     tx_cycle_accum: u64,
+    /// The host has the wires: see [`Self::order`].
+    wired: bool,
+    /// It has a word and has not told the end of it.
+    busy: bool,
     nvic_irq: u32,
     dreq_tx: u8,
     dreq_rx: u8,
@@ -151,6 +155,8 @@ impl SpiRegs {
             tx_fifo: VecDeque::with_capacity(SSP_FIFO_DEPTH),
             rx_fifo: VecDeque::with_capacity(SSP_FIFO_DEPTH),
             tx_cycle_accum: 0,
+            wired: false,
+            busy: false,
             nvic_irq,
             dreq_tx,
             dreq_rx,
@@ -158,12 +164,14 @@ impl SpiRegs {
     }
 
     pub fn reset(&mut self) {
+        let wired = self.wired;
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
         let slot = self.slot.take();
         *self = Self::new(irq, dtx, drx);
         self.slot = slot;
+        self.wired = wired;
     }
 
     /// Puts `device` on the bus, with its chip select at GPIO `cs_pin` (0 to
@@ -232,7 +240,7 @@ impl SpiRegs {
     /// True iff no outstanding work — TX and RX FIFOs empty, no latched
     /// RIS.
     pub fn is_idle(&self) -> bool {
-        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0
+        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0 && !self.busy
     }
 
     /// DREQ: TX FIFO has room and SSE=1.
@@ -257,6 +265,44 @@ impl SpiRegs {
         (self.cr1 & SSPCR1_LBM) != 0
     }
 
+    /// From now on the host has the wires, and no device is asked.
+    pub(crate) fn wire(&mut self) {
+        self.wired = true;
+    }
+
+    /// The next word for the wires, once the one before is through.
+    pub(crate) fn order(&mut self) -> Option<u32> {
+        if self.busy || !self.is_enabled() || self.is_loopback() {
+            return None;
+        }
+        let word = self.tx_fifo.pop_front()?;
+        self.busy = true;
+        Some(word)
+    }
+
+    /// That word is through, and this one has come in.
+    pub(crate) fn done(&mut self, word: u32) {
+        if !std::mem::take(&mut self.busy) || !self.is_enabled() {
+            return;
+        }
+        if self.rx_fifo.len() < SSP_FIFO_DEPTH {
+            self.rx_fifo.push_back(word & self.frame_data_mask());
+        } else {
+            self.ris |= SSP_INT_ROR;
+        }
+    }
+
+    /// How a word looks on the wires.
+    pub(crate) fn frame(&self, clock_tree: &ClockTree) -> SpiFrame {
+        let divisor = u64::from(self.cpsr & 0xFE) * u64::from(1 + (self.cr0 >> 8 & 0xFF));
+        SpiFrame {
+            bits: ((self.cr0 & 0xF).max(3) + 1) as u8,
+            rests_high: self.cr0 & 1 << 6 != 0,
+            second_edge: self.cr0 & 1 << 7 != 0,
+            hz: clock_tree.peri_hz().checked_div(divisor).unwrap_or(0),
+        }
+    }
+
     /// Frame data width mask, per `SSPCR0.DSS` ([3:0]). DSS=3 → 4-bit,
     /// ..., DSS=15 → 16-bit.
     fn frame_data_mask(&self) -> u32 {
@@ -273,7 +319,8 @@ impl SpiRegs {
         let mut sr = 0u32;
         if self.tx_fifo.is_empty() {
             sr |= SSPSR_TFE;
-        } else {
+        }
+        if !self.tx_fifo.is_empty() || self.busy {
             sr |= SSPSR_BSY;
         }
         if self.tx_fifo.len() < SSP_FIFO_DEPTH {
@@ -450,6 +497,13 @@ impl SpiRegs {
     }
 
     pub fn tick(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u64) {
+        if self.wired && !self.is_loopback() {
+            if self.is_enabled() {
+                self.refresh_tx_rx_interrupts();
+                self.route_irq(irqs);
+            }
+            return;
+        }
         if cycles == 0 || !self.is_enabled() || self.tx_fifo.is_empty() {
             return;
         }
@@ -504,6 +558,29 @@ mod tests {
     }
 
     // --- reset / defaults ---------------------------------------------
+
+    #[test]
+    fn a_wired_spi_waits_for_the_host() {
+        let (mut s, mut irqs) = (s0(), 0);
+        s.wire();
+        // 16 bits, mode 3, a hundredth of the clock.
+        s.write32(SSPCR0, 15 | 3 << 6 | 9 << 8, 0, &mut irqs);
+        s.write32(SSPCPSR, 10, 0, &mut irqs);
+        s.write32(SSPCR1, SSPCR1_SSE, 0, &mut irqs);
+        let hz = tree().peri_hz() as u64 / 100;
+        assert_eq!(s.frame(&tree()), SpiFrame { bits: 16, rests_high: true, second_edge: true, hz });
+        s.write32(SSPDR, 0xABCD, 0, &mut irqs);
+        s.write32(SSPDR, 2, 0, &mut irqs);
+        s.tick(1_000_000, &tree(), &mut irqs);
+        assert_eq!((s.order(), s.order()), (Some(0xABCD), None));
+        assert_eq!(s.read32(SSPSR) & SSPSR_RNE, 0);
+        s.done(0x1234);
+        assert_eq!(s.order(), Some(2));
+        assert_ne!(s.read32(SSPSR) & SSPSR_BSY, 0);
+        s.done(5);
+        assert_eq!(s.read32(SSPSR) & SSPSR_BSY, 0);
+        assert_eq!((s.read32(SSPDR), s.read32(SSPDR)), (0x1234, 5));
+    }
 
     #[test]
     fn reset_defaults_all_zero() {

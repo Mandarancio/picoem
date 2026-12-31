@@ -159,6 +159,7 @@ pub use self::sio::Sio;
 pub use picoem_common::Pacer;
 pub use picoem_common::{Clock, PacerSnapshot, PacerStats};
 pub use picoem_common::{I2cDevice, PinState, PwmWave, UartFrame};
+pub use picoem_common::{I2cOrder, I2cReply, SpiFrame, SpiPins};
 
 /// The boot ROM of the chip, under BSD 3; see `NOTICE`.
 pub const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2350/bootrom-combined.bin");
@@ -692,6 +693,60 @@ impl Emulator {
         };
         let on = self.bus.io_bank0.has_pwm() & bit != 0 && self.pins().driven & bit != 0;
         on.then(|| self.bus.pwm.wave(output, self.sys_clk_hz()))?
+    }
+
+    /// From now on the host has the wires of both I2Cs and both SPIs: it takes
+    /// each transfer with `i2c_order` and `spi_order` and tells its end. Serial
+    /// runtime only.
+    pub fn wire_buses(&mut self) {
+        for n in 0..2 {
+            self.bus.i2c[n].wire();
+            self.bus.spi[n].wire();
+        }
+    }
+
+    /// The next byte of I2C `n` for the wires, once the one before is through.
+    pub fn i2c_order(&mut self, n: usize) -> Option<I2cOrder> {
+        self.bus.i2c[n].order()
+    }
+
+    /// How that byte went.
+    pub fn i2c_done(&mut self, n: usize, reply: I2cReply) {
+        self.stirred = true;
+        self.bus.i2c[n].done(reply);
+    }
+
+    /// How many bits I2C `n` puts on the wires in a second, 0 if it is off.
+    pub fn i2c_hz(&mut self, n: usize) -> u64 {
+        let clocks = self.bus.clock_tree;
+        self.bus.i2c[n].hz(&clocks)
+    }
+
+    /// The data and the clock pins of I2C `n`; bit `n` is GPIO `n`.
+    pub fn i2c_pins(&self, n: usize) -> (u64, u64) {
+        self.bus.io_bank0.i2c_pins(n)
+    }
+
+    /// The next word of SPI `n` for the wires, once the one before is through.
+    pub fn spi_order(&mut self, n: usize) -> Option<u32> {
+        self.bus.spi[n].order()
+    }
+
+    /// That word is through, and this one has come in.
+    pub fn spi_done(&mut self, n: usize, word: u32) {
+        self.stirred = true;
+        self.bus.spi[n].done(word);
+    }
+
+    /// How SPI `n` puts a word on the wires.
+    pub fn spi_frame(&mut self, n: usize) -> SpiFrame {
+        let clocks = self.bus.clock_tree;
+        self.bus.spi[n].frame(&clocks)
+    }
+
+    /// The pins of SPI `n`.
+    pub fn spi_pins(&self, n: usize) -> SpiPins {
+        self.bus.io_bank0.spi_pins(n)
     }
 
     /// Puts `device` on the bus of I2C `n`. Without one nobody answers there.
