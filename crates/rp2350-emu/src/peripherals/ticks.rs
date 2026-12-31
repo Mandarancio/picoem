@@ -201,6 +201,20 @@ impl TicksRegs {
         }
     }
 
+    /// The clocks of the system clock between two ticks for TIMER0, and for
+    /// TIMER1, rounded down.
+    pub(crate) fn timer_clocks(&self, clocks: &ClockTree) -> [u64; 2] {
+        [DOMAIN_TIMER0, DOMAIN_TIMER1].map(|domain| {
+            let domain = &self.domains[domain];
+            let sys = u64::from(clocks.sys_clk_hz);
+            match u64::from(clocks.ref_clk_hz) {
+                _ if !domain.enable => u64::MAX,
+                0 => 0,
+                reference => u64::from(domain.cycles) * sys / reference,
+            }
+        })
+    }
+
     pub(crate) fn take_watchdog_edges(&mut self) -> u32 {
         std::mem::take(&mut self.domains[DOMAIN_WATCHDOG].pending_edges)
     }

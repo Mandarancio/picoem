@@ -190,6 +190,18 @@ impl TimerRegs {
         u64::from(self.irq.status(u32::from(self.intr))) << self.irq_base
     }
 
+    /// The microseconds that pass for sure before the next alarm.
+    pub(crate) fn next_alarm(&self) -> Option<u64> {
+        if self.pause {
+            return None;
+        }
+        (0..4)
+            .filter(|n| self.armed & (1 << n) != 0)
+            .filter_map(|n| self.alarm_fire_us[n])
+            .map(|at| at.saturating_sub(self.count_us + 1))
+            .min()
+    }
+
     /// No-op cache invalidation for TIMER's lazy schedule. Retained as
     /// a public entry point because the bus signals rate-change touches
     /// to both TIMER0 and TIMER1 (HLD V5 §5.4), but the TIMER cache is

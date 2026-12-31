@@ -9,8 +9,10 @@ pub mod clock;
 pub mod clocks;
 pub mod divider;
 pub mod fifo;
+pub mod i2c;
 pub mod memory;
 pub mod pacer;
+pub mod pins;
 pub mod pio;
 // Thread-coordination primitives (Dual-execution HLD V1 §6.4 step 1).
 // Worker affinity helpers are OS-gated inside `threaded::worker`, but
@@ -22,9 +24,11 @@ pub use self::clock::Clock;
 pub use self::clocks::{ClockTree, ROSC_FREQ_HZ, XOSC_FREQ_HZ, pll_output_hz};
 pub use self::divider::Divider;
 pub use self::fifo::Fifo;
+pub use self::i2c::I2cDevice;
 pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE};
 pub use self::pacer::Pacer;
 pub use self::pacer::{PacerSnapshot, PacerStats};
+pub use self::pins::{PinState, PwmWave};
 pub use self::pio::PioBlock;
 
 // Former `Peripheral` trait removed — zero impls workspace-wide.

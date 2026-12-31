@@ -158,6 +158,10 @@ pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
 pub use picoem_common::{Clock, PacerSnapshot, PacerStats};
+pub use picoem_common::{I2cDevice, PinState, PwmWave};
+
+/// The boot ROM of the chip, under BSD 3; see `NOTICE`.
+pub const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2350/bootrom-combined.bin");
 
 /// Stop reason when running until a condition.
 pub enum StopReason {
@@ -342,6 +346,8 @@ pub struct Emulator {
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
     pub step_quantum: u32,
+    /// The host has changed an input since the last step.
+    stirred: bool,
     /// An SD card at the pins of a PIO block, see [`Self::attach_sd_pins`].
     sd_at_pins: Option<Box<peripherals::sdcard::SdAtPins>>,
     /// Execution model chosen at build time; cannot change
@@ -644,8 +650,83 @@ impl Emulator {
     /// does not drive them, stronger than the pads' own pulls; bit `n` is GPIO
     /// `n`. A watchdog reboot preserves the wiring. Serial runtime only.
     pub fn gpio_wire(&mut self, mask: u64, level: u64) {
+        self.stirred |= (self.bus.gpio_wired, self.bus.gpio_wired_level) != (mask, level);
         self.bus.gpio_wired = mask;
         self.bus.gpio_wired_level = level;
+    }
+
+    /// What the chip does with its pins at the end of the last step. Serial
+    /// runtime only.
+    pub fn pins(&self) -> PinState {
+        let mut pins = self.bus.pads_bank0.state();
+        let sends = self.bus.io_bank0.uart_tx();
+        pins.driven |= sends;
+        pins.high |= sends;
+        pins
+    }
+
+    /// The PWM wave on GPIO `pin`, if a slice that runs makes one there.
+    pub fn pwm_wave(&self, pin: u8) -> Option<PwmWave> {
+        let bit = 1u64.checked_shl(pin.into())?;
+        let output = match pin {
+            0..=31 => pin as usize % 16,
+            32..=47 => 16 + pin as usize % 8,
+            _ => return None,
+        };
+        let on = self.bus.io_bank0.has_pwm() & bit != 0 && self.pins().driven & bit != 0;
+        on.then(|| self.bus.pwm.wave(output, self.sys_clk_hz()))?
+    }
+
+    /// Puts `device` on the bus of I2C `n`. Without one nobody answers there.
+    pub fn i2c_attach(&mut self, n: usize, device: Option<Box<dyn I2cDevice>>) {
+        self.bus.i2c[n].attach(device);
+    }
+
+    /// Both cores wait for an interrupt or an event, or are halted.
+    pub fn is_asleep(&self) -> bool {
+        match &self.cores {
+            Cores::Arm(cores) => cores
+                .iter()
+                .all(|c| c.is_halted() || c.is_wfe_waiting() || c.is_wfi_waiting()),
+            Cores::RiscV(cores) => cores.iter().all(|c| c.is_halted() || c.wfi_parked),
+        }
+    }
+
+    /// Like [`Self::step`], but a chip that sleeps does so in one step until
+    /// something may happen by itself, though not past `limit`, in cycles of
+    /// the clock. Something that arrives from outside is seen after a step of
+    /// the usual length.
+    pub fn step_to(&mut self, limit: u64) -> Result<u64, EmulatorError> {
+        let usual = self.step_quantum;
+        if self.execution_model == ExecutionModel::Serial
+            && !std::mem::take(&mut self.stirred)
+            && self.is_asleep()
+            && self.bus.is_quiet()
+            && !self.has_systick()
+        {
+            let clocks = self
+                .bus
+                .clocks_without_alarm()
+                .min(self.bus.pwm.next_edge())
+                .min(limit.saturating_sub(self.clock.cycles))
+                .min(1 << 24) as u32;
+            self.step_quantum = clocks.max(usual);
+        }
+        let done = self.step();
+        self.step_quantum = usual;
+        // The pins are put together before the PWM counts.
+        self.bus.update_gpio();
+        done
+    }
+
+    /// A timer of the cores themselves runs.
+    fn has_systick(&self) -> bool {
+        match &self.cores {
+            Cores::Arm(cores) => {
+                self.bus.sio.has_mtime() || cores.iter().any(|c| c.ppb.has_systick())
+            }
+            Cores::RiscV(_) => self.bus.sio.has_mtime(),
+        }
     }
 
     /// `clk_sys` as the firmware has set it.
@@ -1055,6 +1136,7 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            stirred: false,
             sd_at_pins: None,
             execution_model: ExecutionModel::Serial,
             threaded: None,
@@ -1118,7 +1200,10 @@ impl Emulator {
                 ),
                 (IRQ_SIO_IRQ_FIFO, self.bus.sio.fifo_irq(core)),
                 (IRQ_SIO_IRQ_BELL, self.bus.sio.doorbell_pending[core] != 0),
-                (IRQ_SIO_IRQ_MTIMECMP, self.bus.sio.mtime_match_asserted[core]),
+                (
+                    IRQ_SIO_IRQ_MTIMECMP,
+                    self.bus.sio.mtime_match_asserted[core],
+                ),
             ] {
                 match &self.cores {
                     Cores::Arm(cs) if level && !cs[core].ppb.is_irq_active(irq) => {
@@ -1276,6 +1361,7 @@ impl Emulator {
             ),
             _ => return,
         };
+        self.stirred = true;
         let bit = 1 << (pin % 32);
         *mask |= bit;
         if value {
@@ -1688,6 +1774,7 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            stirred: false,
             sd_at_pins: None,
             execution_model: self.execution,
             #[cfg(all(

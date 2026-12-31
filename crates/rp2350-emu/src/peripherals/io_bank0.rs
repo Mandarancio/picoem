@@ -9,8 +9,10 @@ const GPIO_STATUS_OFFSET: u32 = 0;
 const GPIO_CTRL_OFFSET: u32 = 4;
 const GPIO_CTRL_MASK: u32 = 0x3003_f01f;
 const FUNC_NULL: u32 = 31;
-const FUNC_SIO: usize = 5;
+const FUNC_UART: usize = 2;
+const FUNC_PWM: usize = 4;
 const FUNC_XIP_CS1: usize = 9;
+const FUNC_UART_AUX: usize = 11;
 const CS1_PINS: u64 = 1 | (1 << 8) | (1 << 19) | (1 << 47);
 
 pub(crate) fn supports_cs1(pin: u8) -> bool {
@@ -109,11 +111,23 @@ impl IoBank0Regs {
         self.summary[core] != 0
     }
 
+    /// The pins with the function PWM.
+    pub(crate) fn has_pwm(&self) -> u64 {
+        self.functions[FUNC_PWM]
+    }
+
+    /// The pins that a UART sends on. Only their level at rest is modelled.
+    pub(crate) fn uart_tx(&self) -> u64 {
+        const TX: u64 = 0x1111_1111_1111;
+        self.functions[FUNC_UART] & TX | self.functions[FUNC_UART_AUX] & TX << 2
+    }
+
+    // `sources` are the functions from PWM on: PWM, SIO and the PIO blocks.
     // Function selection affects the driver. All peripherals can sample the input.
     pub(crate) fn sample(
         &mut self,
         pads: &mut PadsBank0Regs,
-        sources: [Pins; 4],
+        sources: [Pins; 5],
         cs1_asserted: bool,
         wired: Pins,
         external: Pins,
@@ -122,7 +136,7 @@ impl IoBank0Regs {
         let mut out = if cs1_asserted { 0 } else { select };
         let mut oe = select;
         for (index, source) in sources.iter().enumerate() {
-            let mux = self.functions[FUNC_SIO + index];
+            let mux = self.functions[FUNC_PWM + index];
             out |= source.value & mux;
             oe |= source.mask & mux;
         }
@@ -345,7 +359,13 @@ mod tests {
         let mut drive = |value, pad_ctrl| {
             pads.write32(pad, pad_ctrl, 0);
             let sio = Pins { value, mask: bit };
-            let input = io.sample(&mut pads, [sio, empty, empty, empty], false, empty, empty);
+            let input = io.sample(
+                &mut pads,
+                [empty, sio, empty, empty, empty],
+                false,
+                empty,
+                empty,
+            );
             (input, io.read32(gpio_status_offset(46)))
         };
         assert_eq!(drive(bit, 0x56), (bit, 0x0402_2200));
@@ -362,7 +382,7 @@ mod tests {
         b.write32(0x25c, 15 << 24, 0);
         b.write32(pin, 31 | 3 << 16, 0);
         let empty = Pins::default();
-        let input = b.sample(&mut pad, [empty; 4], false, empty, empty);
+        let input = b.sample(&mut pad, [empty; 5], false, empty, empty);
         assert_eq!(input, 1 << 46);
         assert_eq!(b.read32(0x28c), 1 << 24);
         b.write32(pin, 31 | 3 << 28, 0);

@@ -1107,7 +1107,7 @@ fn update_gpio(shared: &SharedState) {
     let apb = &mut *apb;
     let input = apb.io_bank0.sample(
         &mut apb.pads_bank0,
-        [sio, pio(0), pio(1), pio(2)],
+        [apb.pwm.pins(), sio, pio(0), pio(1), pio(2)],
         false,
         Pins::default(),
         external,

@@ -900,10 +900,7 @@ impl Bus {
     /// 4 above each.
     #[inline]
     pub fn is_sio_gpio_out_replicating_reg(reg_offset: u32) -> bool {
-        matches!(
-            reg_offset,
-            0x010..=0x04C
-        )
+        matches!(reg_offset, 0x010..=0x04C)
     }
 
     fn boot_ram_read8(&self, addr: u32) -> u8 {
@@ -1279,7 +1276,6 @@ impl Bus {
             // Forced and previously latched IRQs can fire even with no active channels.
             self.dma.route_irqs(&self.atomics);
         }
-
     }
 
     /// Raise the IRQ lines encoded in `bits` via `assert_irq_shared`.
@@ -1464,6 +1460,32 @@ impl Bus {
         self.flash_loaded = loaded;
     }
 
+    /// Nothing but the timers and the PWM has work to do.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.pio
+            .iter()
+            .all(|pio| !pio.any_sm_enabled() && pio.pending_irqs() == 0)
+            && self.dma.is_idle()
+            && self.uart.iter().all(|uart| uart.is_quiet())
+            && self.spi.iter().all(|spi| spi.is_idle())
+            && self.adc.is_idle()
+            && self.usbctrl.is_quiet()
+            && !self.hstx.is_on()
+            && !self.watchdog.is_enabled()
+            && self.powman.is_idle()
+    }
+
+    /// A number of clocks in which no alarm of a timer goes off. 0: one is due.
+    pub(crate) fn clocks_without_alarm(&self) -> u64 {
+        self.ticks
+            .timer_clocks(&self.clock_tree)
+            .into_iter()
+            .zip([&self.timer0, &self.timer1])
+            .filter_map(|(clocks, timer)| Some(timer.next_alarm()?.saturating_mul(clocks)))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn update_gpio(&mut self) {
         use crate::peripherals::io_bank0::{Pins, pin_bits};
         let sio = Pins {
@@ -1487,7 +1509,7 @@ impl Bus {
         };
         let input = self.io_bank0.sample(
             &mut self.pads_bank0,
-            [sio, pio[0], pio[1], pio[2]],
+            [self.pwm.pins(), sio, pio[0], pio[1], pio[2]],
             self.qmi.cs1_asserted(),
             wired,
             external,
@@ -1543,7 +1565,11 @@ impl Bus {
             // CSn have pull-ups, SD1, SD0 and SCK pull-downs. The bootrom
             // takes a low CSn for the BOOTSEL button, a high SD1 for the
             // UART boot strap.
-            if self.bootsel { 0xC000_0000 } else { 0xC800_0000 }
+            if self.bootsel {
+                0xC000_0000
+            } else {
+                0xC800_0000
+            }
         } else if self.flash_loaded {
             // Advance simple LFSR for variation, then force bit 29 on
             // most reads. Real QSPI lines are noisy — bias toward "alive".
@@ -1580,7 +1606,11 @@ impl Bus {
     /// 16 MiB. The addresses past its end start again at 0, as on a chip,
     /// and firmware can erase and program it.
     pub fn attach_flash(&mut self, size_bytes: usize) {
-        self.memory.attach_flash(size_bytes.clamp(4096, xip::QMI_WINDOW_SIZE).next_power_of_two());
+        self.memory.attach_flash(
+            size_bytes
+                .clamp(4096, xip::QMI_WINDOW_SIZE)
+                .next_power_of_two(),
+        );
         self.flash_chip = true;
         self.flash_loaded = true;
         self.reset_xip_cache();
@@ -2021,9 +2051,7 @@ impl Bus {
                     return 0;
                 }
             },
-            0x2 if offset < SRAM_SIZE as u32 => {
-                self.memory.sram_read8(offset)
-            }
+            0x2 if offset < SRAM_SIZE as u32 => self.memory.sram_read8(offset),
             0x4 | 0x5 => {
                 let canonical = addr & !0x3000;
                 let base = canonical & 0xFFFF_F000;
@@ -2325,7 +2353,8 @@ impl Bus {
                             // SYSINFO: read-only, ignore byte writes
                         }
                         BOOTRAM_BASE => {
-                            self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
+                            self.bootram
+                                .write_narrow(canonical & 0xFFF, val as u32, 1, alias);
                         }
                         QMI_BASE => {
                             self.qmi_write(
@@ -3071,7 +3100,8 @@ impl Bus {
                             // SYSINFO: read-only, ignore halfword writes
                         }
                         BOOTRAM_BASE => {
-                            self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
+                            self.bootram
+                                .write_narrow(canonical & 0xFFF, val as u32, 2, alias);
                         }
                         QMI_BASE => {
                             self.qmi_write(
@@ -3856,10 +3886,7 @@ impl Bus {
     /// method for the reader contract. Gated behind `testing` so
     /// release builds don't expose the bookkeeping.
     #[cfg(feature = "testing")]
-    pub fn dma_channel_transfer_event(
-        &self,
-        ch_idx: usize,
-    ) -> crate::dma::ChannelTransferEvent {
+    pub fn dma_channel_transfer_event(&self, ch_idx: usize) -> crate::dma::ChannelTransferEvent {
         self.dma.channel_transfer_event(ch_idx)
     }
 }

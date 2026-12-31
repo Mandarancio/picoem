@@ -15,7 +15,9 @@ pub(crate) fn gpio_mask(bank: usize) -> u32 {
 
 /// RP2350-E2 ignores address bit 7 when a write releases a spinlock.
 pub(crate) fn released_spinlock(offset: u32) -> Option<usize> {
-    (0x100..=0x1fc).contains(&offset).then_some(((offset >> 2) & 31) as usize)
+    (0x100..=0x1fc)
+        .contains(&offset)
+        .then_some(((offset >> 2) & 31) as usize)
 }
 
 /// `MTIME_CTRL.EN` bit mask (datasheet §3.1 Table 80, bit 0).
@@ -527,6 +529,11 @@ impl Sio {
             self.mtime = self.mtime.wrapping_add(u64::from(n));
             self.update_timer_matches();
         }
+    }
+
+    /// The platform timer is to raise an interrupt some time.
+    pub(crate) fn has_mtime(&self) -> bool {
+        self.mtimecmp.iter().any(|cmp| *cmp != u64::MAX)
     }
 
     fn update_timer_matches(&mut self) {

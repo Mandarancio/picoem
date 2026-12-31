@@ -301,6 +301,13 @@ impl UartRegs {
         self.dreq_rx
     }
 
+    /// Nothing is on its way in or out. What waits to be read has raised the
+    /// timeout.
+    pub(crate) fn is_quiet(&self) -> bool {
+        let read = self.rx_fifo.is_empty() || self.ris & UART_INT_RT != 0;
+        self.tx_fifo.is_empty() && self.line.is_empty() && read
+    }
+
     /// True iff the UART has no outstanding work (TX FIFO drained, RX
     /// FIFO empty, no latched RIS bit).
     pub fn is_idle(&self) -> bool {

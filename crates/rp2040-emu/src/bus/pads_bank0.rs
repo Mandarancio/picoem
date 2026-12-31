@@ -39,6 +39,22 @@ impl PadsBank0 {
         *self = Self::new();
     }
 
+    /// The pads with only the pull-up on, and those with only the pull-down.
+    pub(crate) fn pulls(&self) -> (u32, u32) {
+        let (mut up, mut down) = (0, 0);
+        for (pin, pad) in self.pads.iter().enumerate() {
+            up |= u32::from(pad >> 2 & 3 == 0b10) << pin;
+            down |= u32::from(pad >> 2 & 3 == 0b01) << pin;
+        }
+        (up, down)
+    }
+
+    /// The pads that may drive their pins: OD is off.
+    pub(crate) fn outputs(&self) -> u32 {
+        let on = |(pin, pad): (usize, &u32)| u32::from(pad >> 7 & 1 == 0) << pin;
+        self.pads.iter().enumerate().map(on).sum()
+    }
+
     pub fn read32(&self, offset: u32) -> u32 {
         let off = offset & 0xFFF;
         match off {

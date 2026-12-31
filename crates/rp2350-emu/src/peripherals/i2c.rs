@@ -8,19 +8,18 @@
 //! ([`crate::irq::IRQ_I2C0_IRQ`] = 36, a `u64` bit on `bus.irq_pending`)
 //! and routing via [`crate::Bus::assert_irq_shared`].
 //!
-//! # Bus-scan ACK model
+//! # Who answers
 //!
-//! For V5 scope, this emulator NACKs every address by default
-//! (`ALWAYS_ACK_ADDRS` is empty) -- the corpus `bus_scan` scenario
-//! expects NACK-everything behaviour and the runner validates via
-//! `IC_RAW_INTR_STAT.TX_ABRT` (the latching indicator; note that
-//! `IC_TX_ABRT_SOURCE` is transient and auto-cleared by STOP). If
-//! scenarios later require at-least-one-slave, extend
-//! `ALWAYS_ACK_ADDRS` with the specific address(es).
+//! What the host has put on the bus with `Emulator::i2c_attach`; without it
+//! every address is refused. A byte takes no time.
+//!
+//! `IC_TX_ABRT_SOURCE` keeps the reason until `IC_CLR_TX_ABRT` is read, as the
+//! data sheet has it and as the SDK's `i2c_write_blocking` needs it: that
+//! looks there after the controller has ended the transfer.
 
 use std::collections::VecDeque;
 
-use picoem_common::clocks::ClockTree;
+use picoem_common::{I2cDevice, clocks::ClockTree};
 
 use crate::dreq::{DREQ_I2C0_RX, DREQ_I2C0_TX};
 use crate::irq::IRQ_I2C0_IRQ;
@@ -74,7 +73,6 @@ const IC_CON_IC_RESTART_EN: u32 = 1 << 5;
 // --- IC_DATA_CMD bits -------------------------------------------------
 const DATA_CMD_READ: u32 = 1 << 8;
 const DATA_CMD_STOP: u32 = 1 << 9;
-#[allow(dead_code)]
 const DATA_CMD_RESTART: u32 = 1 << 10;
 
 // --- Interrupt bits (shared across INTR_STAT / RAW_INTR_STAT / MASK) --
@@ -101,11 +99,6 @@ const STATUS_RFNE: u32 = 1 << 3;
 const STATUS_RFF: u32 = 1 << 4;
 const STATUS_MST_ACTIVITY: u32 = 1 << 5;
 
-/// Addresses the emulator fakes as ACKing. Empty for the V5 bus_scan
-/// corpus — the Pi lab rig scans a bus with no devices attached.
-/// Extend later if a scenario needs a specific slave stub.
-pub const ALWAYS_ACK_ADDRS: &[u32] = &[];
-
 /// DW_apb_i2c FIFO depth.
 pub const I2C_FIFO_DEPTH: usize = 16;
 
@@ -114,6 +107,8 @@ const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
 /// TX_ABRT reason bit for 10-bit master abort (repurposed as
 /// "unsupported 10-bit addressing").
 const ABRT_10ADDR1_NOACK: u32 = 1 << 2;
+/// TX_ABRT reason bit for a byte that the device did not take.
+const ABRT_TXDATA_NOACK: u32 = 1 << 3;
 
 pub struct I2cRegs {
     con: u32,
@@ -137,6 +132,10 @@ pub struct I2cRegs {
     nvic_irq: u32,
     dreq_tx: u8,
     dreq_rx: u8,
+    /// The direction of the transfer that is under way.
+    transfer: Option<bool>,
+    /// Whoever is on the bus.
+    device: Option<Box<dyn I2cDevice>>,
 }
 
 impl I2cRegs {
@@ -168,6 +167,8 @@ impl I2cRegs {
             tx_fifo: VecDeque::with_capacity(I2C_FIFO_DEPTH),
             rx_fifo: VecDeque::with_capacity(I2C_FIFO_DEPTH),
             activity: false,
+            transfer: None,
+            device: None,
             nvic_irq,
             dreq_tx,
             dreq_rx,
@@ -178,7 +179,9 @@ impl I2cRegs {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let device = self.device.take();
         *self = Self::new(irq, dtx, drx);
+        self.device = device;
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -237,55 +240,86 @@ impl I2cRegs {
     }
 
     fn route_irq(&self, irqs: &mut u64) {
-        if (self.raw_intr_stat & self.intr_mask) != 0 {
+        if (self.raw() & self.intr_mask) != 0 {
             *irqs |= 1u64 << self.nvic_irq;
         }
     }
 
     /// Apply the "wrote to IC_DATA_CMD while EN=1" side effect.
     fn simulate_transaction(&mut self, cmd: u32, irqs: &mut u64) {
-        if !self.is_enabled() {
+        if !self.is_enabled() || self.raw_intr_stat & INT_TX_ABRT != 0 {
+            // After an abort the TX FIFO takes nothing until CLR_TX_ABRT.
             return;
         }
-        self.activity = true;
-        self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
-        let slave = self.tar & 0x3FF;
-        let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
-        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
         let is_read = (cmd & DATA_CMD_READ) != 0;
-
-        if !ack {
-            self.raw_intr_stat |= INT_TX_ABRT;
-            if ten_bit {
-                self.tx_abrt_source |= ABRT_10ADDR1_NOACK;
-            } else {
-                self.tx_abrt_source |= ABRT_7B_ADDR_NOACK;
+        if self.transfer != Some(is_read) || (cmd & DATA_CMD_RESTART) != 0 {
+            self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
+            if self.transfer.is_some() {
+                self.raw_intr_stat |= INT_RESTART_DET;
             }
-            self.tx_fifo.clear();
-        } else if is_read {
+            self.transfer = Some(is_read);
+            self.activity = true;
+            // 10-bit addressing is not modelled: nobody answers.
+            if (self.con & IC_CON_10BIT_ADDR_MASTER) != 0 {
+                return self.abort(ABRT_10ADDR1_NOACK, irqs);
+            }
+            let address = (self.tar & 0x7F) as u8;
+            let device = self.device.as_mut();
+            if !device.is_some_and(|device| device.start(address, is_read)) {
+                return self.abort(ABRT_7B_ADDR_NOACK, irqs);
+            }
+        }
+        let Some(device) = &mut self.device else {
+            return;
+        };
+        if is_read {
+            let byte = device.read();
             if self.rx_fifo.len() < I2C_FIFO_DEPTH {
-                self.rx_fifo.push_back(0xFF);
+                self.rx_fifo.push_back(byte.into());
             }
             if self.rx_fifo.len() > (self.rx_tl as usize) {
                 self.raw_intr_stat |= INT_RX_FULL;
             }
-        } else if self.tx_fifo.len() < I2C_FIFO_DEPTH {
-            self.tx_fifo.push_back(cmd & 0xFF);
-            if self.tx_fifo.len() <= self.tx_tl as usize {
-                self.raw_intr_stat |= INT_TX_EMPTY;
-            }
+        } else if !device.write(cmd as u8) {
+            return self.abort(ABRT_TXDATA_NOACK, irqs);
         }
-
-        if (cmd & DATA_CMD_STOP) != 0 || !ack {
-            self.raw_intr_stat |= INT_STOP_DET;
-            self.activity = false;
-            // DW_apb_i2c auto-clears the abort source register when the
-            // bus returns to idle after STOP. The snapshot is transient --
-            // only valid while IC_RAW_INTR_STAT.TX_ABRT is asserted.
-            // Once STOP completes, silicon clears it.
-            self.tx_abrt_source = 0;
+        if (cmd & DATA_CMD_STOP) != 0 {
+            self.stop();
         }
         self.route_irq(irqs);
+    }
+
+    /// The bus is free again.
+    fn stop(&mut self) {
+        self.raw_intr_stat |= INT_STOP_DET;
+        self.activity = false;
+        self.transfer = None;
+        if let Some(device) = &mut self.device {
+            device.stop();
+        }
+    }
+
+    /// Nobody acknowledges. The controller ends the transfer by itself and
+    /// keeps `why` until the firmware reads `IC_CLR_TX_ABRT`: the SDK looks at
+    /// it only after TX_EMPTY.
+    fn abort(&mut self, why: u32, irqs: &mut u64) {
+        self.tx_abrt_source |= why;
+        self.raw_intr_stat |= INT_TX_ABRT;
+        self.stop();
+        self.route_irq(irqs);
+    }
+
+    /// `IC_RAW_INTR_STAT`. TX_EMPTY is no latch but the level of the FIFO,
+    /// which a byte leaves at once here.
+    fn raw(&self) -> u32 {
+        let empty = self.is_enabled() && self.tx_fifo.len() <= self.tx_tl as usize;
+        self.raw_intr_stat | if empty { INT_TX_EMPTY } else { 0 }
+    }
+
+    /// Who is on the bus. It stays there over a reset of the chip.
+    pub(crate) fn attach(&mut self, device: Option<Box<dyn I2cDevice>>) {
+        self.device = device;
+        self.transfer = None;
     }
 
     pub fn read32(&mut self, offset: u32) -> u32 {
@@ -304,9 +338,9 @@ impl I2cRegs {
             IC_SS_SCL_LCNT => self.ss_scl_lcnt,
             IC_FS_SCL_HCNT => self.fs_scl_hcnt,
             IC_FS_SCL_LCNT => self.fs_scl_lcnt,
-            IC_INTR_STAT => self.raw_intr_stat & self.intr_mask,
+            IC_INTR_STAT => self.raw() & self.intr_mask,
             IC_INTR_MASK => self.intr_mask,
-            IC_RAW_INTR_STAT => self.raw_intr_stat,
+            IC_RAW_INTR_STAT => self.raw(),
             IC_RX_TL => self.rx_tl,
             IC_TX_TL => self.tx_tl,
             IC_CLR_INTR => {
@@ -447,6 +481,7 @@ impl I2cRegs {
                     self.tx_fifo.clear();
                     self.rx_fifo.clear();
                     self.activity = false;
+                    self.transfer = None;
                 }
             }
             IC_SDA_HOLD => {
@@ -485,6 +520,24 @@ impl I2cRegs {
 impl Default for I2cRegs {
     fn default() -> Self {
         Self::new(IRQ_I2C0_IRQ, DREQ_I2C0_TX, DREQ_I2C0_RX)
+    }
+}
+
+/// Answers at 0x3C and 0x50 with 0xFF, and takes bytes below 0xF0.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Stub;
+
+#[cfg(test)]
+impl I2cDevice for Stub {
+    fn start(&mut self, address: u8, _: bool) -> bool {
+        matches!(address, 0x3C | 0x50)
+    }
+    fn write(&mut self, byte: u8) -> bool {
+        byte < 0xF0
+    }
+    fn read(&mut self) -> u8 {
+        0xFF
     }
 }
 
@@ -544,19 +597,15 @@ mod tests {
 
     #[test]
     fn nack_default_for_bus_scan() {
-        // With an empty ALWAYS_ACK_ADDRS, every transaction NACKs.
+        // With nobody on the bus every transaction NACKs.
         let mut i = i0();
         let mut irqs = 0u64;
         i.write32(IC_TAR, 0x3C, 0, &mut irqs);
         i.write32(IC_ENABLE, 1, 0, &mut irqs);
         // Issue a dummy read-with-stop.
         i.write32(IC_DATA_CMD, DATA_CMD_READ | DATA_CMD_STOP, 0, &mut irqs);
-        // IC_RAW_INTR_STAT.TX_ABRT latches until explicitly cleared --
-        // this is the durable abort indicator. IC_TX_ABRT_SOURCE is
-        // transient and auto-cleared by STOP (matching DW_apb_i2c
-        // silicon behaviour).
         assert_ne!(i.raw_intr_stat & INT_TX_ABRT, 0);
-        assert_eq!(i.tx_abrt_source, 0, "auto-cleared by STOP");
+        assert_eq!(i.tx_abrt_source, ABRT_7B_ADDR_NOACK);
         assert_ne!(i.raw_intr_stat & INT_STOP_DET, 0);
     }
 
@@ -662,9 +711,7 @@ mod tests {
         assert_ne!(i.raw_intr_stat & INT_TX_ABRT, 0);
         // No STOP bit was set, but `!ack` also asserts STOP_DET (line 279).
         assert_ne!(i.raw_intr_stat & INT_STOP_DET, 0);
-        // 7-bit address path: ABRT_7B_ADDR_NOACK *was* set during the
-        // transaction but auto-cleared once STOP completed.
-        assert_eq!(i.tx_abrt_source, 0);
+        assert_eq!(i.tx_abrt_source, ABRT_7B_ADDR_NOACK);
     }
 
     /// IC_DATA_CMD: write-with-RESTART (no STOP, no CMD/READ). Same NACK
@@ -1151,5 +1198,44 @@ mod tests {
         let snapshot_con = i.con;
         i.write32(0x1FC, 0xDEAD, 0, &mut irqs);
         assert_eq!(i.con, snapshot_con);
+    }
+
+    /// What the SDK's `i2c_write_blocking` goes by.
+    #[test]
+    fn a_refusal_stays_until_it_is_read() {
+        let mut i = i0();
+        let mut irqs = 0;
+        i.write32(IC_TAR, 0x48, 0, &mut irqs);
+        i.write32(IC_ENABLE, 1, 0, &mut irqs);
+        i.write32(IC_DATA_CMD, 0, 0, &mut irqs);
+        let raw = i.read32(IC_RAW_INTR_STAT);
+        assert_eq!(
+            raw & (INT_TX_EMPTY | INT_STOP_DET | INT_TX_ABRT),
+            INT_TX_EMPTY | INT_STOP_DET | INT_TX_ABRT
+        );
+        assert_eq!(i.read32(IC_TX_ABRT_SOURCE), ABRT_7B_ADDR_NOACK);
+        i.read32(IC_CLR_TX_ABRT);
+        assert_eq!(i.read32(IC_TX_ABRT_SOURCE), 0);
+    }
+
+    #[test]
+    fn a_device_answers_and_may_refuse_a_byte() {
+        let mut i = i0();
+        let mut irqs = 0;
+        i.attach(Some(Box::new(Stub)));
+        i.write32(IC_TAR, 0x3C, 0, &mut irqs);
+        i.write32(IC_ENABLE, 1, 0, &mut irqs);
+        i.write32(IC_DATA_CMD, 0x12, 0, &mut irqs);
+        assert_eq!(i.read32(IC_RAW_INTR_STAT) & (INT_TX_ABRT | INT_STOP_DET), 0);
+        i.write32(
+            IC_DATA_CMD,
+            DATA_CMD_READ | DATA_CMD_RESTART | DATA_CMD_STOP,
+            0,
+            &mut irqs,
+        );
+        assert_ne!(i.read32(IC_RAW_INTR_STAT) & INT_STOP_DET, 0);
+        assert_eq!(i.read32(IC_DATA_CMD), 0xFF);
+        i.write32(IC_DATA_CMD, 0xF1, 0, &mut irqs);
+        assert_eq!(i.read32(IC_TX_ABRT_SOURCE), ABRT_TXDATA_NOACK);
     }
 }

@@ -415,6 +415,13 @@ pub struct Bus {
     /// cover the ISA pins it injects (IOW#, IOR#, AD0..AD9) but **not**
     /// PSRAM pins (GPIO0..3) — those still belong to the on-chip merge.
     pub external_gpio_in_mask: u32,
+    /// Pins that something outside holds at a level while the chip does not
+    /// drive them, stronger than the pads' own pulls.
+    pub(crate) gpio_wired: u32,
+    /// The levels of the [`Self::gpio_wired`] pins.
+    pub(crate) gpio_wired_level: u32,
+    /// What the chip puts out on its pins.
+    pub(crate) gpio_driven: io_bank0::Pins,
     /// Per-core event flag for WFE/SEV / FIFO event protocol.
     pub event_flag: [bool; 2],
     /// Per-core WFE-park flag. `true` means the core is sleeping on
@@ -515,6 +522,9 @@ impl Bus {
             psram: None,
             external_gpio_in_override: 0,
             external_gpio_in_mask: 0,
+            gpio_wired: 0,
+            gpio_wired_level: 0,
+            gpio_driven: Default::default(),
             event_flag: [false; 2],
             wfe_waiting: [false; 2],
             active_core: 0,
@@ -1785,6 +1795,18 @@ impl Bus {
             && self.adc.is_idle()
             && self.pwm.is_idle()
             && self.dma.is_idle()
+    }
+
+    /// Nothing but the timer and the PWM has work to do.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.pio_all_idle()
+            && self.dma.is_idle()
+            && [&self.uart0, &self.uart1]
+                .iter()
+                .all(|uart| uart.is_quiet())
+            && self.spi0.is_idle()
+            && self.spi1.is_idle()
+            && self.adc.is_idle()
     }
 
     /// True iff at least one PIO SM is enabled in either block, or any

@@ -776,6 +776,10 @@ impl Ppb {
     ///
     /// TODO: CLKSOURCE=0 ref-clock scaling — currently all cycles tick the
     /// counter regardless of CLKSOURCE.
+    pub(crate) fn has_systick(&self) -> bool {
+        self.syst_csr & SYST_CSR_ENABLE != 0
+    }
+
     pub fn systick_advance(&mut self, core_cycles: u64) {
         let delta = core_cycles.wrapping_sub(self.last_systick_cycles);
         self.last_systick_cycles = core_cycles;

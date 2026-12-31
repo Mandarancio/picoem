@@ -26514,8 +26514,8 @@ mod stage3_io_peripherals_residue {
         assert_eq!(i.read32(i2c_p::IC_CLR_INTR), 0);
         // INT_RX_FULL is the only bit not auto-cleared by IC_CLR_INTR;
         // since the bus_scan-style transaction NACKs (no rx push), all
-        // auto-clear bits should be gone.
-        assert_eq!(i.read32(i2c_p::IC_RAW_INTR_STAT), 0);
+        // auto-clear bits should be gone. TX_EMPTY is the level of the FIFO.
+        assert_eq!(i.read32(i2c_p::IC_RAW_INTR_STAT), i2c_p::INT_TX_EMPTY);
     }
 
     /// Each individual `IC_CLR_*` arm: read returns 0, raw bit cleared.

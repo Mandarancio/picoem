@@ -333,6 +333,11 @@ impl UsbCtrl {
         self.frame_at = old.frame_at;
     }
 
+    /// Nothing is plugged in, nor was.
+    pub(crate) fn is_quiet(&self) -> bool {
+        !self.live
+    }
+
     /// Puts `plug` into the port, or empties it. What was there goes first, and
     /// the host role sees that before it sees a new device.
     pub fn plug(&mut self, plug: Option<UsbPlug>) {

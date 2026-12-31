@@ -75,6 +75,10 @@ use picoem_common::clocks::ClockTree;
 pub const UARTDR: u32 = 0x000;
 /// Offset: `UARTRSR_ECR` — receive status / error clear.
 pub const UARTRSR_ECR: u32 = 0x004;
+/// UARTRSR's overrun flag.
+const UARTRSR_OE: u32 = 1 << 3;
+/// UARTDR's overrun flag, beside the byte.
+const UARTDR_OE: u32 = 1 << 11;
 /// Offset: `UARTFR` — flag register (read-only).
 pub const UARTFR: u32 = 0x018;
 /// Offset: `UARTILPR` — IrDA low-power counter. Reads as 0.
@@ -192,6 +196,16 @@ pub struct UartRegs {
     /// enable gate) is appended here so harnesses can mirror the wire to
     /// stderr. Drained by `drain_tx_log`. Invisible to guest software.
     tx_wire_log: VecDeque<u8>,
+    /// What has left the TX pin, if the host listens ([`Self::listen`]).
+    heard: Option<Vec<u8>>,
+    /// What is on its way to the RX pin ([`Self::arrive`]).
+    line: VecDeque<u8>,
+    /// sysclk cycles since the last byte from there.
+    line_cycles: u64,
+    /// sysclk cycles since the RX FIFO got or gave a byte: the timeout's.
+    rx_quiet: u64,
+    /// A byte was lost, and none has got into the RX FIFO since.
+    overrun: bool,
 }
 
 impl UartRegs {
@@ -215,6 +229,11 @@ impl UartRegs {
             tx_cycle_accum: 0,
             nvic_irq,
             tx_wire_log: VecDeque::new(),
+            heard: None,
+            line: VecDeque::new(),
+            line_cycles: 0,
+            rx_quiet: 0,
+            overrun: false,
         }
     }
 
@@ -225,17 +244,95 @@ impl UartRegs {
         self.tx_wire_log.drain(..).collect()
     }
 
+    /// A host at the TX pin: from now on [`Self::take_heard`] gives what is
+    /// sent. Survives a reset, as a cable does.
+    pub fn listen(&mut self) {
+        self.heard.get_or_insert_default();
+    }
+
+    /// The bytes sent since the last call.
+    pub fn take_heard(&mut self) -> Vec<u8> {
+        self.heard.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// A byte arrives at the RX pin. `false`: the FIFO is full, or the UART
+    /// is off, and the host keeps the byte.
+    pub fn receive(&mut self, byte: u8) -> bool {
+        let room = self.rx_fifo.len() < self.tx_capacity();
+        if !self.is_enabled() || !room {
+            return false;
+        }
+        self.push_rx(byte);
+        true
+    }
+
+    /// Bytes on the wire to the RX pin. Unlike those of [`Self::receive`]
+    /// they come at the baud rate, one after the other, and what the RX FIFO
+    /// has no room for is lost.
+    pub fn arrive(&mut self, bytes: &[u8]) {
+        if self.line.is_empty() {
+            self.line_cycles = 0;
+        }
+        self.line.extend(bytes);
+    }
+
+    /// How many bytes are still on that wire.
+    pub fn on_the_line(&self) -> usize {
+        self.line.len()
+    }
+
+    /// The baud rate, 0 if the UART is off.
+    pub fn baud(&self, clock_tree: &ClockTree) -> u64 {
+        let div_64 = u64::from(self.ibrd & 0xFFFF) * 64 + u64::from(self.fbrd & 0x3F);
+        if !self.is_enabled() || div_64 == 0 {
+            return 0;
+        }
+        clock_tree.peri_hz() * 4 / div_64
+    }
+
+    /// The RX FIFO gets a byte; there is room.
+    fn push_rx(&mut self, byte: u8) {
+        self.rx_fifo.push_back(byte);
+        self.rx_quiet = 0;
+        self.overrun = false;
+        if self.rx_fifo.len() >= self.rx_threshold() {
+            self.ris |= UART_INT_RX;
+        }
+    }
+
+    /// `UARTIFLS.RXIFLSEL`: so many bytes raise the receive interrupt.
+    fn rx_threshold(&self) -> usize {
+        let cap = UART_FIFO_DEPTH;
+        match self.ifls >> 3 & 7 {
+            _ if !self.fifos_enabled() => 1,
+            0 => cap / 8,
+            1 => cap / 4,
+            3 => (cap * 3) / 4,
+            4 => (cap * 7) / 8,
+            _ => cap / 2,
+        }
+    }
+
     /// Reset every field to post-init defaults.
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
+        let heard = self.heard.take();
         *self = Self::new(irq);
+        self.heard = heard;
     }
 
     /// True iff the UART has no outstanding work (TX FIFO drained, RX
     /// FIFO empty). Used by `Bus::all_peripherals_idle` to keep the
     /// fast-path taken whenever firmware isn't actively transmitting.
     pub fn is_idle(&self) -> bool {
-        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0
+        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.line.is_empty() && self.ris == 0
+    }
+
+    /// Nothing is on its way in or out. What waits to be read has raised the
+    /// timeout.
+    pub(crate) fn is_quiet(&self) -> bool {
+        let read = self.rx_fifo.is_empty() || self.ris & UART_INT_RT != 0;
+        self.tx_fifo.is_empty() && self.line.is_empty() && read
     }
 
     /// DREQ: TX FIFO has room and the UART is enabled. Consumed by the
@@ -328,8 +425,6 @@ impl UartRegs {
     /// Recompute `ris` from the live state. TX interrupt latches when
     /// the FIFO level drops to at or below the configured trigger level.
     /// RX interrupt latches when FIFO level rises above the threshold.
-    ///
-    /// Phase 2 only models TX. RX path is deferred.
     fn refresh_tx_interrupt(&mut self) {
         let lvl = self.tx_fifo.len();
         let thresh = self.tx_fill_threshold();
@@ -383,7 +478,10 @@ impl UartRegs {
     /// Read a UART register by offset.
     pub fn read32(&mut self, offset: u32) -> u32 {
         match offset {
-            UARTDR => self.read_dr() as u32,
+            UARTDR => {
+                let oe = if self.overrun { UARTDR_OE } else { 0 };
+                u32::from(self.read_dr()) | oe
+            }
             UARTRSR_ECR => self.rsr_ecr & 0xF,
             UARTFR => self.fr_read(),
             UARTILPR => 0,
@@ -513,7 +611,46 @@ impl UartRegs {
     /// otherwise return 0. Side-effect: clears the RX path's error
     /// flags in the low nibble of RSR (not modelled in Phase 2).
     fn read_dr(&mut self) -> u8 {
-        self.rx_fifo.pop_front().unwrap_or(0)
+        let byte = self.rx_fifo.pop_front().unwrap_or(0);
+        self.rx_quiet = 0;
+        if self.rx_fifo.len() < self.rx_threshold() {
+            self.ris &= !UART_INT_RX;
+        }
+        if self.rx_fifo.is_empty() {
+            self.ris &= !UART_INT_RT;
+        }
+        byte
+    }
+
+    /// The receiving side: what is on the wire gets into the FIFO, and what
+    /// stays there raises the timeout after 32 bits' time.
+    fn tick_rx(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u32) {
+        if !self.is_enabled() || self.cr & UARTCR_RXE == 0 {
+            self.line.clear();
+            return;
+        }
+        let byte_time = self.sysclks_per_byte(clock_tree);
+        if !self.line.is_empty() {
+            self.line_cycles = self.line_cycles.saturating_add(u64::from(cycles));
+            while self.line_cycles >= byte_time
+                && let Some(byte) = self.line.pop_front()
+            {
+                self.line_cycles -= byte_time;
+                if self.rx_fifo.len() < self.tx_capacity() {
+                    self.push_rx(byte);
+                } else {
+                    self.overrun = true;
+                    self.rsr_ecr |= UARTRSR_OE;
+                    self.ris |= UART_INT_OE;
+                }
+            }
+        } else if !self.rx_fifo.is_empty() {
+            self.rx_quiet = self.rx_quiet.saturating_add(u64::from(cycles));
+            if self.rx_quiet >= byte_time.saturating_mul(32) / 10 {
+                self.ris |= UART_INT_RT;
+            }
+        }
+        self.route_irq(irqs);
     }
 
     /// Push a byte into the TX FIFO. If the UART is disabled or
@@ -556,6 +693,9 @@ impl UartRegs {
     /// model pops one byte from the TX FIFO every `sysclks_per_byte`
     /// cycles; level-crossings below `UARTIFLS.TXIFLSEL` latch TXIS.
     pub fn tick(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u32) {
+        if !self.line.is_empty() || !self.rx_fifo.is_empty() {
+            self.tick_rx(cycles, clock_tree, irqs);
+        }
         if cycles == 0 || !self.is_tx_enabled() || self.tx_fifo.is_empty() {
             return;
         }
@@ -563,7 +703,10 @@ impl UartRegs {
         self.tx_cycle_accum = self.tx_cycle_accum.saturating_add(cycles as u64);
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
-            self.tx_fifo.pop_front();
+            let byte = self.tx_fifo.pop_front().unwrap();
+            if let Some(heard) = &mut self.heard {
+                heard.push(byte);
+            }
         }
         self.refresh_tx_interrupt();
         self.route_irq(irqs);

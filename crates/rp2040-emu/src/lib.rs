@@ -177,6 +177,12 @@ pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
 
 pub use picoem_common::Pacer;
 pub use picoem_common::{Clock, PacerSnapshot, PacerStats};
+pub use picoem_common::{I2cDevice, PinState, PwmWave};
+
+/// The boot ROM of the chip, version B2; see `NOTICE` for its licence.
+pub const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2040/bootrom-rp2040-b2.bin");
+
+use bus::io_bank0::Pins;
 
 /// ROSC nominal frequency (~6.5 MHz). RP2040 boots on ROSC at the same
 /// nominal rate as RP2350; PLL configuration (if any) happens later in
@@ -217,6 +223,10 @@ pub struct Emulator {
     pub clock: Clock,
     /// Cycles advanced per call to [`Self::step`].
     pub step_quantum: u32,
+    /// The host has changed an input since the last step.
+    stirred: bool,
+    /// The clock runs on while both cores wait: [`Self::step_to`].
+    clock_runs: bool,
     /// Total PIO ticks performed in the slow path
     /// (`tick_pio_and_route_irqs`). Diagnostic-only — used by the
     /// PicoGUS harness to confirm PIO is actually being driven.
@@ -429,6 +439,9 @@ impl Emulator {
         self.bus.gpio_in = 0;
         self.bus.external_gpio_in_override = 0;
         self.bus.external_gpio_in_mask = 0;
+        self.bus.gpio_wired = 0;
+        self.bus.gpio_wired_level = 0;
+        self.bus.gpio_driven = Default::default();
         self.bus.end_core1_step();
 
         self.clock = Clock { cycles: 0 };
@@ -720,39 +733,22 @@ impl Emulator {
             self.clock.cycles = self.clock.cycles.wrapping_add(c0.max(c1));
         }
 
-        let consumed = self.clock.cycles.wrapping_sub(start);
-        // tech_debt §1649: when both cores are blocked (halted-or-WFE)
-        // and the inner loop made no progress, `consumed == 0` and
-        // neither the fast-path nor the slow-path below would advance
-        // the master clock — so a TIMER alarm scheduled in the future
-        // could never fire to wake either core. Detect that exact
-        // state, advance the master clock to the soonest scheduled
-        // IRQ-raising alarm (capped by `step_quantum`), tick lazy
-        // peripherals once, drain the resulting IRQs to the NVICs, and
-        // let `wake_checks` at the tail un-halt the woken core. Take
-        // the early return so we don't double-advance via fast/slow
-        // path. Production fix per HLD V2 / tech_debt §1649 Option 1.
-        if consumed == 0
-            && (self.cores[0].is_halted() || self.bus.wfe_waiting[0])
-            && (self.cores[1].is_halted() || self.bus.wfe_waiting[1])
-            && self.bus.irq_pending == 0
-            && self.bus.nvics[0].pending_and_enabled() == 0
-            && self.bus.nvics[1].pending_and_enabled() == 0
-            && let Some(deadline) = self.bus.next_scheduled_lazy_deadline()
-            && deadline > self.bus.master_cycle
-        {
-            // Cap a single advance at `step_quantum`. If the deadline is
-            // farther out, the caller's `run`/`run_quantum` loop iterates
-            // and the next `step()` re-enters this branch, closing the
-            // gap across multiple quanta — never silently stalls.
-            let max_advance = self.step_quantum as u64;
-            let advance = (deadline - self.bus.master_cycle).min(max_advance);
-            self.clock.cycles = self.clock.cycles.wrapping_add(advance);
-            self.bus.master_cycle = self.clock.cycles;
-            self.bus.tick_peripherals(advance as u32);
-            self.drain_pending_irqs_to_cores();
-            self.wake_checks();
-            return advance;
+        let mut consumed = self.clock.cycles.wrapping_sub(start);
+        // Both cores wait, or are halted: the clocks run on to the next alarm,
+        // but not further than a quantum. The rest of the step is the usual
+        // one, so that whatever wakes a core is seen. Without an alarm
+        // nothing passes, unless the host says so with `step_to`.
+        let alarm = self
+            .bus
+            .next_scheduled_lazy_deadline()
+            .filter(|at| *at > self.bus.master_cycle);
+        if consumed == 0 && self.is_asleep() && (self.clock_runs || alarm.is_some()) {
+            consumed = self.step_quantum.into();
+            if let Some(deadline) = alarm {
+                consumed = consumed.min(deadline - self.bus.master_cycle);
+            }
+            self.clock.cycles = self.clock.cycles.wrapping_add(consumed);
+            (c0_total, c1_total) = (consumed, consumed);
         }
         // See the fn docstring for the rationale on the fast-path and
         // the per-cycle interleave. Measured impact of the fast-path
@@ -843,6 +839,12 @@ impl Emulator {
             if self.bus.sio.fifo_irq(core) && !active {
                 self.bus.nvics[core].set_pending(irq as u8);
             }
+            // So is that of the pins.
+            let irq = crate::irq::IRQ_IO_IRQ_BANK0;
+            let active = self.cores[core].regs.ipsr() == irq + 16;
+            if self.bus.io_bank0.irq_pending(core) && !active {
+                self.bus.nvics[core].set_pending(irq as u8);
+            }
         }
     }
 
@@ -854,6 +856,11 @@ impl Emulator {
     /// runs after this call so the SysTick handler is taken on the
     /// next quantum boundary.
     fn tick_systick(&mut self, c0: u32, c1: u32) {
+        // One that is off has nothing to count.
+        let [c0, c1] = [(0, c0), (1, c1)].map(|(i, clocks)| {
+            let on = self.bus.systicks[i].is_enabled();
+            if on { clocks } else { 0 }
+        });
         for _ in 0..c0 {
             if self.bus.systicks[0].tick() {
                 self.bus.ppb[0].icsr |= 1 << 26;
@@ -1090,6 +1097,8 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            stirred: false,
+            clock_runs: false,
             pio_tick_count: self.pio_tick_count,
             pio_tick_iow_low_count: self.pio_tick_iow_low_count,
             pio0_sm0_max_pc: self.pio0_sm0_max_pc,
@@ -1147,12 +1156,23 @@ impl Emulator {
     /// `bus.gpio_in` would be silently clobbered the next time
     /// `update_gpio` ran.
     pub(crate) fn update_gpio(&mut self) {
-        let mut out = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
-        for pio in &self.bus.pio {
-            let pio_mask = pio.pad_oe;
-            out = (out & !pio_mask) | (pio.pad_out & pio_mask);
-        }
-        out &= 0x3FFF_FFFF;
+        let sio = Pins {
+            value: self.bus.sio.gpio_out,
+            mask: self.bus.sio.gpio_oe,
+        };
+        let pio = [0, 1].map(|i| Pins {
+            value: self.bus.pio[i].pad_out,
+            mask: self.bus.pio[i].pad_oe,
+        });
+        let (value, mask) = self.bus.pwm.pins();
+        let mut driven = self.bus.io_bank0.route(sio, pio, Pins { value, mask });
+        driven.mask &= self.bus.pads_bank0.outputs() & 0x3FFF_FFFF;
+        driven.value &= driven.mask;
+        self.bus.gpio_driven = driven;
+        let wired = self.bus.gpio_wired;
+        let pulled_up = self.bus.pads_bank0.pulls().0 & self.bus.io_bank0.in_use();
+        let idle = self.bus.gpio_wired_level & wired | pulled_up & !wired;
+        let mut out = driven.value | idle & !driven.mask;
         if let Some(ref mut psram) = self.bus.psram
             && let Some(miso) = psram.tick(out)
         {
@@ -1164,7 +1184,7 @@ impl Emulator {
         if ext_mask != 0 {
             out = (out & !ext_mask) | (self.bus.external_gpio_in_override & ext_mask);
         }
-        self.bus.gpio_in = out;
+        self.bus.gpio_in = self.bus.io_bank0.see(out) & 0x3FFF_FFFF;
     }
 
     /// WFE/SEV / WFI quantum-end wake check. See `wrk_docs/2026.04.26
@@ -1191,9 +1211,14 @@ impl Emulator {
     fn wake_checks(&mut self) {
         for core in 0..2 {
             // WFE wake: parked core + latched event = consume + un-park.
-            if self.bus.wfe_waiting[core] && self.bus.event_flag[core] {
-                self.bus.event_flag[core] = false;
-                self.bus.wfe_waiting[core] = false;
+            // So does an interrupt that the core will take.
+            if self.bus.wfe_waiting[core] {
+                let taken = self.cores[core].regs.primask & 1 == 0
+                    && self.bus.nvics[core].pending_and_enabled() != 0;
+                if taken || self.bus.event_flag[core] {
+                    self.bus.event_flag[core] = false;
+                    self.bus.wfe_waiting[core] = false;
+                }
             }
             // WFI wake: halted core + pending+enabled IRQ = un-halt.
             // Reuses `halted` so this also wakes a BKPT-halted core if
@@ -1300,6 +1325,109 @@ impl Emulator {
             self.bus.sio.gpio_out &= !mask;
         }
         self.update_gpio();
+    }
+
+    /// Something outside holds the pins in `mask` at `level` while the chip
+    /// does not drive them, stronger than the pads' own pulls; bit `n` is GPIO
+    /// `n`. Serial runtime only.
+    pub fn gpio_wire(&mut self, mask: u64, level: u64) {
+        let (mask, level) = (mask as u32, level as u32);
+        self.stirred |= (self.bus.gpio_wired, self.bus.gpio_wired_level) != (mask, level);
+        self.bus.gpio_wired = mask;
+        self.bus.gpio_wired_level = level;
+    }
+
+    /// What the chip does with its pins at the end of the last step. Serial
+    /// runtime only.
+    pub fn pins(&self) -> PinState {
+        let sends = self.bus.io_bank0.uart_tx();
+        let (up, down) = self.bus.pads_bank0.pulls();
+        PinState {
+            driven: (self.bus.gpio_driven.mask | sends).into(),
+            high: (self.bus.gpio_driven.value | sends).into(),
+            pull_up: up.into(),
+            pull_down: down.into(),
+        }
+    }
+
+    /// The PWM wave on GPIO `pin`, if a slice that runs makes one there.
+    pub fn pwm_wave(&self, pin: u8) -> Option<PwmWave> {
+        let bit = 1u32.checked_shl(pin.into())?;
+        let on = self.bus.io_bank0.has_pwm() & self.bus.gpio_driven.mask & bit != 0;
+        on.then(|| self.bus.pwm.wave(pin as usize % 16, self.sys_clk_hz()))?
+    }
+
+    /// `clk_sys` as the firmware has set it.
+    pub fn sys_clk_hz(&self) -> u32 {
+        self.bus.clock_tree.sys_clk_hz
+    }
+
+    /// A host at UART `n`'s TX pin, from now on.
+    pub fn uart_listen(&mut self, n: usize) {
+        self.uart(n).listen();
+    }
+
+    /// What UART `n` has sent since the last call.
+    pub fn uart_take_heard(&mut self, n: usize) -> Vec<u8> {
+        self.uart(n).take_heard()
+    }
+
+    /// Bytes on the wire to the RX pin of UART `n`: they come at the baud
+    /// rate, and are lost if nobody takes them.
+    pub fn uart_arrive(&mut self, n: usize, bytes: &[u8]) {
+        self.stirred = true;
+        self.uart(n).arrive(bytes);
+    }
+
+    /// How many bytes are still on that wire.
+    pub fn uart_on_the_line(&mut self, n: usize) -> usize {
+        self.uart(n).on_the_line()
+    }
+
+    /// The baud rate of UART `n`, 0 if it is off.
+    pub fn uart_baud(&mut self, n: usize) -> u64 {
+        let clocks = self.bus.clock_tree;
+        self.uart(n).baud(&clocks)
+    }
+
+    fn uart(&mut self, n: usize) -> &mut peripherals::uart::UartRegs {
+        [&mut self.bus.uart0, &mut self.bus.uart1][n]
+    }
+
+    /// Puts `device` on the bus of I2C `n`. Without one nobody answers there.
+    pub fn i2c_attach(&mut self, n: usize, device: Option<Box<dyn I2cDevice>>) {
+        [&mut self.bus.i2c0, &mut self.bus.i2c1][n].attach(device);
+    }
+
+    /// Both cores wait for an interrupt or an event, or are halted.
+    pub fn is_asleep(&self) -> bool {
+        (0..2).all(|i| self.cores[i].is_halted() || self.bus.wfe_waiting[i])
+    }
+
+    /// Like [`Self::step`], but a chip that sleeps does so in one step until
+    /// something may happen by itself, though not past `limit`, in cycles of
+    /// the clock. Something that arrives from outside is seen after a step of
+    /// the usual length. Gives the clock, unlike [`Self::step`].
+    pub fn step_to(&mut self, limit: u64) -> Result<u64, EmulatorError> {
+        let usual = self.step_quantum;
+        if self.execution_model == ExecutionModel::Serial
+            && !std::mem::take(&mut self.stirred)
+            && self.is_asleep()
+            && self.bus.irq_pending == 0
+            && self.bus.is_quiet()
+            && !self.bus.systicks.iter().any(|tick| tick.is_enabled())
+        {
+            let clocks = limit
+                .saturating_sub(self.clock.cycles)
+                .min(self.bus.pwm.next_edge())
+                .min(1 << 24) as u32;
+            self.step_quantum = clocks.max(usual);
+        }
+        self.clock_runs = true;
+        let done = self.step();
+        self.clock_runs = false;
+        self.step_quantum = usual;
+        done.map(|_| self.clock.cycles)
     }
 
     /// Read all GPIO pins as a bitmask. Debug-only: asserts the
@@ -1489,6 +1617,8 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            stirred: false,
+            clock_runs: false,
             pio_tick_count: 0,
             pio_tick_iow_low_count: 0,
             pio0_sm0_max_pc: 0,

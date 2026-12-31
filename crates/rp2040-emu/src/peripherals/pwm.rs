@@ -13,7 +13,7 @@
 //! # Counter cadence
 //!
 //! Per HLD V7 §5.3 Phase 3 simplification: each enabled slice increments
-//! its CTR by 1 per `clk_sys` cycle, ignoring `CH_DIV`. The corpus
+//! its CTR by 1 per `clk_sys` cycle, at the pace of `CH_DIV`. The corpus
 //! `hello_pwm` programs small TOP values so this is faithful enough for
 //! the corpus to reach the wrap-interrupt handler. Fractional divider
 //! support is a Phase 4 concern.
@@ -31,7 +31,7 @@
 //! | Offset | Name    | Access | Notes                                |
 //! |--------|---------|--------|--------------------------------------|
 //! | `0x00` | `CHn_CSR` | R/W  | Per-slice control.                   |
-//! | `0x04` | `CHn_DIV` | R/W  | Per-slice divisor (storage-only).    |
+//! | `0x04` | `CHn_DIV` | R/W  | Per-slice divisor, 8.4 fixed point.  |
 //! | `0x08` | `CHn_CTR` | R/W  | Counter. Writes load the counter.    |
 //! | `0x0C` | `CHn_CC`  | R/W  | Channel A (low16) + B (high16) cmp.  |
 //! | `0x10` | `CHn_TOP` | R/W  | Wrap value.                          |
@@ -45,13 +45,12 @@
 //!
 //! # Deferred from Phase 3
 //!
-//! * `CH_DIV` fractional cadence (Phase 4).
 //! * `PH_CORRECT` phase-correct counter mode (triangle wave).
 //! * `A_INV` / `B_INV` output inversion.
 //! * Output pin fan-out to GPIO (pads still driven by SIO / PIO paths).
 //! * DMA DREQ generation on wrap (Phase 4).
 
-use picoem_common::clocks::ClockTree;
+use picoem_common::{PwmWave, clocks::ClockTree};
 
 use super::apply_alias_rmw;
 
@@ -113,6 +112,12 @@ pub struct PwmSlice {
     pub ctr: u16,
     pub cc: u32,
     pub top: u16,
+    /// What is left of a step of the divider, in sixteenths of a clock.
+    rest: u32,
+    /// CC as the outputs have it: a new one counts from the next wrap.
+    level: u32,
+    /// On the way down, with `PH_CORRECT`.
+    down: bool,
 }
 
 impl PwmSlice {
@@ -123,7 +128,36 @@ impl PwmSlice {
             ctr: 0,
             cc: 0,
             top: TOP_RESET as u16,
+            rest: 0,
+            level: 0,
+            down: false,
         }
+    }
+
+    /// `DIV` in sixteenths. An integer part of 0 stands for 256.
+    fn divisor(&self) -> u32 {
+        let div = self.div & 0x0FFF;
+        if div >> 4 == 0 { div | 0x1000 } else { div }
+    }
+
+    /// Counts on by `steps` and tells how often the counter came to 0. With
+    /// `PH_CORRECT` it goes up to TOP and down again.
+    fn count(&mut self, steps: u32) -> u64 {
+        let counts = u64::from(self.top) + 1;
+        if self.csr & CSR_PH_CORRECT == 0 {
+            // CTR above a TOP that was lowered: as if it wrapped at once
+            let to = u64::from(self.ctr) + u64::from(steps);
+            self.ctr = (to % counts) as u16;
+            self.down = false;
+            return to / counts;
+        }
+        let ctr = u64::from(self.ctr).min(counts - 1);
+        let from = if self.down { 2 * counts - 1 - ctr } else { ctr };
+        let to = from + u64::from(steps);
+        let at = to % (2 * counts);
+        self.down = at >= counts;
+        self.ctr = if self.down { 2 * counts - 1 - at } else { at } as u16;
+        to / (2 * counts)
     }
 }
 
@@ -158,6 +192,77 @@ impl PwmRegs {
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
         *self = Self::new(irq);
+    }
+
+    /// What the slices put on their outputs, for the pins with the function
+    /// PWM: a level and whether it is driven, one bit for each of the outputs
+    /// 0A, 0B, 1A, ... Output B is an input when it gates the counter.
+    pub(crate) fn outputs(&self) -> (u32, u32) {
+        let (mut level, mut driven) = (0, 0);
+        for (i, slice) in self.slices.iter().enumerate() {
+            let on = |cc: u32, inverted: u32| {
+                u32::from((u32::from(slice.ctr) < cc) != (slice.csr & inverted != 0))
+            };
+            let a = on(slice.level & 0xFFFF, CSR_A_INV);
+            let b = on(slice.level >> 16, CSR_B_INV);
+            level |= (a | b << 1) << (2 * i);
+            driven |= (1 | u32::from(slice.csr & CSR_DIVMODE_MASK == 0) << 1) << (2 * i);
+        }
+        (level, driven)
+    }
+
+    /// [`Self::outputs`] on the pins that have them: levels, and which are
+    /// driven. Each output is on two pins, 16 apart.
+    pub(crate) fn pins(&self) -> (u32, u32) {
+        let (level, driven) = self.outputs();
+        (level | level << 16, driven | driven << 16)
+    }
+
+    /// The clocks until the first of the outputs may change, or a counter
+    /// wraps.
+    pub(crate) fn next_edge(&self) -> u64 {
+        let running = self.slices.iter().filter(|s| s.csr & CSR_EN != 0);
+        running
+            .map(|slice| {
+                let counts = u64::from(slice.top) + 1;
+                let (at, end) = match slice.csr & CSR_PH_CORRECT != 0 {
+                    true if slice.down => (2 * counts - 1 - u64::from(slice.ctr), 2 * counts),
+                    true => (slice.ctr.into(), 2 * counts),
+                    false => (slice.ctr.into(), counts),
+                };
+                let levels = [slice.level & 0xFFFF, slice.level >> 16].map(u64::from);
+                let steps = levels
+                    .into_iter()
+                    .flat_map(|level| [level, end.saturating_sub(level)])
+                    .filter(|to| *to > at)
+                    .fold(end.saturating_sub(at).max(1), |to_go, to| {
+                        to_go.min(to - at)
+                    });
+                (steps * u64::from(slice.divisor()) - u64::from(slice.rest)).div_ceil(16)
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The part of the time that output `2 * slice + (0 for A, 1 for B)` is
+    /// high, and its periods in a second. None: the slice stands still.
+    pub(crate) fn wave(&self, output: usize, sys_hz: u32) -> Option<PwmWave> {
+        let slice = &self.slices[output / 2];
+        if slice.csr & CSR_EN == 0 {
+            return None;
+        }
+        let counts = f64::from(slice.top) + 1.0;
+        let cc = f64::from(slice.level >> (16 * (output % 2)) & 0xFFFF);
+        let high = (cc / counts).min(1.0);
+        let inverted = slice.csr & [CSR_A_INV, CSR_B_INV][output % 2] != 0;
+        let turns = if slice.csr & CSR_PH_CORRECT != 0 {
+            2.0
+        } else {
+            1.0
+        };
+        let hz = f64::from(sys_hz) * 16.0 / (f64::from(slice.divisor()) * counts * turns);
+        let duty = if inverted { 1.0 - high } else { high };
+        Some(PwmWave { duty, hz })
     }
 
     /// Synthetic view of the `PWM_EN` register at offset 0xA0. Each bit
@@ -253,16 +358,21 @@ impl PwmRegs {
                     // 16.4 fixed-point: low 12 bits used by real silicon
                     // (4 fractional + 8 integer). Mask and store.
                     self.slices[slice].div = stored & 0x0FFF;
+                    self.slices[slice].rest = 0;
                 }
                 SLICE_CTR => {
                     let mut stored = self.slices[slice].ctr as u32;
                     apply_alias_rmw(&mut stored, value, alias);
                     self.slices[slice].ctr = stored as u16;
+                    self.slices[slice].down = false;
                 }
                 SLICE_CC => {
                     let mut stored = self.slices[slice].cc;
                     apply_alias_rmw(&mut stored, value, alias);
                     self.slices[slice].cc = stored;
+                    if self.slices[slice].csr & CSR_EN == 0 {
+                        self.slices[slice].level = stored;
+                    }
                 }
                 SLICE_TOP => {
                     let mut stored = self.slices[slice].top as u32;
@@ -327,12 +437,12 @@ impl PwmRegs {
 
     /// Advance the PWM peripheral by `cycles` `clk_sys` ticks.
     ///
-    /// Phase 3 simplification: CTR advances by 1 per sys_clk on every
-    /// enabled slice, ignoring CH_DIV. When CTR is at TOP the next
-    /// sys_clk wraps it to 0 and latches the wrap bit in INTR.
+    /// CTR advances once for each `CH_DIV` clocks on every enabled slice.
+    /// When CTR is at TOP the next count wraps it to 0, latches the wrap bit
+    /// in INTR and takes over a new CC.
     ///
-    /// The counter period is `TOP + 1` sys_clks: `0, 1, ..., TOP, 0, ...`.
-    /// If `cycles` spans more than one period only a single wrap bit is
+    /// The counter period is `TOP + 1` counts: `0, 1, ..., TOP, 0, ...`, and
+    /// twice that with `PH_CORRECT`. If `cycles` spans more than one period only a single wrap bit is
     /// latched — INTR is a bitmap firmware W1Cs, it can't count wraps.
     pub fn tick(&mut self, cycles: u32, _clock_tree: &ClockTree, irqs: &mut u32) {
         if cycles == 0 {
@@ -346,19 +456,11 @@ impl PwmRegs {
             if (slice.csr & CSR_EN) == 0 {
                 continue;
             }
-            let top = slice.top as u64;
-            let period = top + 1;
-            let old_ctr = slice.ctr as u64;
-            // New counter position after `cycles` advances, modulo one
-            // period. With TOP=0 the period is 1 and every cycle wraps.
-            let new_ctr = (old_ctr + cycles as u64) % period;
-            // The first wrap happens at offset `top + 1 - old_ctr`
-            // sys_clks from now. Any `cycles >= that offset` triggers
-            // at least one wrap.
-            let to_first_wrap = period - old_ctr;
-            let wrapped = (cycles as u64) >= to_first_wrap;
-            slice.ctr = new_ctr as u16;
-            if wrapped {
+            let total = slice.rest + cycles * 16;
+            let divisor = slice.divisor();
+            slice.rest = total % divisor;
+            if slice.count(total / divisor) != 0 {
+                slice.level = slice.cc;
                 self.latch_wrap(slice_idx);
             }
         }
@@ -697,5 +799,63 @@ mod tests {
         p.intr = 0b1111_0000;
         p.write32(INTR, 0b0101_0000, 0, &mut irqs);
         assert_eq!(p.intr, 0b1010_0000, "only bits set in value get W1C'd");
+    }
+
+    /// What an oscilloscope would see at 0A and 0B, clock by clock.
+    fn scope(pwm: &mut PwmRegs, clocks: usize) -> (Vec<bool>, Vec<bool>) {
+        let mut irqs = 0;
+        (0..clocks)
+            .map(|_| {
+                let level = pwm.outputs().0;
+                pwm.tick(1, &default_tree(), &mut irqs);
+                (level & 1 != 0, level & 2 != 0)
+            })
+            .unzip()
+    }
+
+    #[test]
+    fn the_outputs_follow_the_counter() {
+        let mut pwm = PwmRegs::new(PWM_IRQ);
+        let mut irqs = 0;
+        pwm.write32(SLICE_TOP, 9, 0, &mut irqs);
+        pwm.write32(SLICE_CC, 7 << 16 | 3, 0, &mut irqs);
+        pwm.write32(SLICE_CSR, CSR_EN | CSR_B_INV, 0, &mut irqs);
+        let (a, b) = scope(&mut pwm, 10);
+        assert_eq!(a, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| n < 3));
+        assert_eq!(b, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| n >= 7));
+        // A new level waits for the wrap.
+        pwm.tick(1, &default_tree(), &mut irqs);
+        pwm.write32(SLICE_CC, 8, 0, &mut irqs);
+        assert_eq!(scope(&mut pwm, 9).0.iter().filter(|a| **a).count(), 2);
+        assert_eq!(scope(&mut pwm, 10).0.iter().filter(|a| **a).count(), 8);
+        let wave = pwm.wave(0, 1_000_000).unwrap();
+        assert_eq!((wave.duty, wave.hz), (0.8, 100_000.0));
+        assert_eq!(pwm.wave(1, 1_000_000).unwrap().duty, 1.0);
+        assert_eq!(pwm.wave(2, 1_000_000), None);
+    }
+
+    #[test]
+    fn phase_correct_goes_up_and_down() {
+        let mut pwm = PwmRegs::new(PWM_IRQ);
+        let mut irqs = 0;
+        pwm.write32(SLICE_TOP, 4, 0, &mut irqs);
+        pwm.write32(SLICE_CC, 2, 0, &mut irqs);
+        pwm.write32(SLICE_CSR, CSR_EN | CSR_PH_CORRECT, 0, &mut irqs);
+        let on = [1, 1, 0, 0, 0, 0, 0, 0, 1, 1].map(|n| n == 1);
+        assert_eq!(scope(&mut pwm, 10).0, on);
+        assert_eq!(pwm.wave(0, 1_000_000).unwrap().hz, 100_000.0);
+        // Asleep it goes from edge to edge: down past 2, to the end, up to 2.
+        assert_eq!(
+            [(); 3].map(|_| {
+                let clocks = pwm.next_edge() as u32;
+                pwm.tick(clocks, &default_tree(), &mut irqs);
+                clocks
+            }),
+            [2, 6, 2]
+        );
+        // In one step it comes to the same.
+        pwm.tick(17, &default_tree(), &mut irqs);
+        assert_eq!(pwm.slices[0].ctr, 2);
+        assert!(pwm.slices[0].down);
     }
 }

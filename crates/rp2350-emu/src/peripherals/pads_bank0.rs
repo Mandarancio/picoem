@@ -1,6 +1,7 @@
 //! RP2350 pad controls and digital input/output gating (DS-4 §9.6).
 
 use super::apply_alias_rmw;
+use picoem_common::PinState;
 
 /// PADS_BANK0 base (RP2350 datasheet §9.11.3).
 pub const PADS_BANK0_BASE: u32 = 0x4003_8000;
@@ -32,6 +33,7 @@ pub struct PadsBank0Regs {
     voltage_select: u32,
     pads: [u32; PAD_COUNT],
     pulled_up: u64,
+    pulled_down: u64,
     isolated: u64,
     output: u64,
     drive: u64,
@@ -45,6 +47,7 @@ impl PadsBank0Regs {
             voltage_select: 0,
             pads: [PAD_RESET; PAD_COUNT],
             pulled_up: 0,
+            pulled_down: 0,
             isolated: ALL_PADS,
             output: 0,
             drive: 0,
@@ -55,6 +58,16 @@ impl PadsBank0Regs {
 
     pub fn pulled_up(&self) -> u64 {
         self.pulled_up
+    }
+
+    /// What a chip outside sees of the pads.
+    pub(crate) fn state(&self) -> PinState {
+        PinState {
+            driven: self.drive,
+            high: self.output & self.drive,
+            pull_up: self.pulled_up,
+            pull_down: self.pulled_down,
+        }
     }
 
     /// External active-low chip selects have pull-ups when the pad is undriven.
@@ -81,6 +94,7 @@ impl PadsBank0Regs {
         }
         self.input_enabled &= self.isolated;
         self.pulled_up &= self.isolated;
+        self.pulled_down = (self.pulled_down & self.isolated) | (ALL_PADS & !self.isolated);
         self.output_enabled |= ALL_PADS & !self.isolated;
     }
 
@@ -125,6 +139,10 @@ impl PadsBank0Regs {
             self.isolated &= !bit;
             let set = |mask: &mut u64, on| *mask = *mask & !bit | if on { bit } else { 0 };
             set(&mut self.pulled_up, stored & (PAD_PUE | PAD_PDE) == PAD_PUE);
+            set(
+                &mut self.pulled_down,
+                stored & (PAD_PUE | PAD_PDE) == PAD_PDE,
+            );
             set(&mut self.input_enabled, stored & PAD_IE != 0);
             set(&mut self.output_enabled, stored & PAD_OD == 0);
         }

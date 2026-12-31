@@ -3755,6 +3755,8 @@ mod phase2_uart_spi_i2c {
         // CMD_WRITE. Expect STOP_DET latched and NO TX_ABRT.
         let mut bus = Bus::new();
         release_all(&mut bus);
+        bus.i2c0
+            .attach(Some(Box::new(crate::peripherals::i2c::Stub)));
         // TAR writes need EN=0.
         bus.write32(I2C0_BASE + IC_TAR, 0x3C);
         bus.write32(I2C0_BASE + IC_ENABLE, 1);
@@ -5511,6 +5513,10 @@ mod stage2_bus_coverage {
     #[test]
     fn collect_dreqs_covers_every_lane() {
         let mut bus = Bus::new();
+        bus.i2c0
+            .attach(Some(Box::new(crate::peripherals::i2c::Stub)));
+        bus.i2c1
+            .attach(Some(Box::new(crate::peripherals::i2c::Stub)));
         // Release every relevant peripheral.
         bus.write32(
             0x4000_F000,
@@ -5628,6 +5634,7 @@ mod stage2_i2c_coverage {
     #[test]
     fn status_exposes_every_fifo_flag() {
         let mut i = I2cRegs::new(IRQ);
+        i.attach(Some(Box::new(crate::peripherals::i2c::Stub)));
         let mut irqs = 0;
         // Target ACK + enable.
         i.write32(IC_TAR, 0x3C, 0, &mut irqs);
@@ -5675,6 +5682,7 @@ mod stage2_i2c_coverage {
     #[test]
     fn rx_tl_threshold_triggers_rx_full() {
         let mut i = I2cRegs::new(IRQ);
+        i.attach(Some(Box::new(crate::peripherals::i2c::Stub)));
         let mut irqs = 0;
         i.write32(IC_TAR, 0x3C, 0, &mut irqs);
         i.write32(IC_RX_TL, 1, 0, &mut irqs); // trigger above 1 entry
@@ -5829,27 +5837,6 @@ mod stage2_i2c_coverage {
             ..picoem_common::clocks::ClockTree::default()
         };
         i.tick(10, &tree, &mut irqs);
-    }
-
-    /// TX FIFO saturation + non-empty status paths (i2c.rs:217 false,
-    /// 244 false, 247 false, 308 false).
-    #[test]
-    fn tx_fifo_saturation_exposes_full_flags() {
-        let mut i = I2cRegs::new(IRQ);
-        let mut irqs = 0;
-        i.write32(IC_TAR, 0x3C, 0, &mut irqs);
-        i.write32(IC_TX_TL, 0, 0, &mut irqs); // never latches TX_EMPTY
-        i.write32(IC_ENABLE, 1, 0, &mut irqs);
-        // Push 20 writes (non-read) → TX saturates at depth 16.
-        for _ in 0..20u32 {
-            i.write32(IC_DATA_CMD, 0x33, 0, &mut irqs);
-        }
-        // TX FIFO is non-empty → is_idle false arm.
-        assert!(!i.is_idle());
-        // Read STATUS with full TX — TFNF clear, TFE clear.
-        let s = i.read32(IC_STATUS);
-        assert_eq!(s & (1 << 1), 0, "TFNF clear when TX is full");
-        assert_eq!(s & (1 << 2), 0, "TFE clear when TX has data");
     }
 
     /// RX FIFO above rx_tl stays above after FIFO pop (i2c.rs:339 false
@@ -11833,15 +11820,21 @@ mod stage4_core_residue_v2 {
     #[test]
     fn is_wide_rejects_m33_only_prefixes() {
         // 0b11101 (0xE800..0xEFFF) — Thumb-32 on M33 only.
-        for hw0 in [0xE800u16, 0xE900, 0xEA00, 0xEB00, 0xEC00, 0xED00, 0xEE00, 0xEF00] {
+        for hw0 in [
+            0xE800u16, 0xE900, 0xEA00, 0xEB00, 0xEC00, 0xED00, 0xEE00, 0xEF00,
+        ] {
             assert!(!is_wide(hw0), "{hw0:#06x} is M33-only wide");
         }
         // 0b11111 (0xF800..0xFFFF) — Thumb-32 on M33 only.
-        for hw0 in [0xF800u16, 0xF900, 0xFA00, 0xFB00, 0xFC00, 0xFD00, 0xFE00, 0xFF00] {
+        for hw0 in [
+            0xF800u16, 0xF900, 0xFA00, 0xFB00, 0xFC00, 0xFD00, 0xFE00, 0xFF00,
+        ] {
             assert!(!is_wide(hw0), "{hw0:#06x} is M33-only wide");
         }
         // 0b11110 IS the M0+ wide prefix.
-        for hw0 in [0xF000u16, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700] {
+        for hw0 in [
+            0xF000u16, 0xF100, 0xF200, 0xF300, 0xF400, 0xF500, 0xF600, 0xF700,
+        ] {
             assert!(is_wide(hw0), "{hw0:#06x} is the M0+ wide prefix");
         }
     }
@@ -11937,8 +11930,7 @@ mod stage4_core_residue_v2 {
         cpu.decode_cache[11].tag = 0x2000_0016; // SRAM
         // BULK alongside other region bits — the BULK guard must win.
         cpu.invalidate_decode_cache_regions(
-            crate::bus::invalidation_regions::BULK
-                | crate::bus::invalidation_regions::ROM,
+            crate::bus::invalidation_regions::BULK | crate::bus::invalidation_regions::ROM,
         );
         for slot in cpu.decode_cache.iter() {
             assert_eq!(slot.tag, u32::MAX, "BULK clears every slot");
@@ -11974,8 +11966,7 @@ mod stage4_core_residue_v2 {
         cpu.decode_cache[2].tag = 0x0000_1004; // ROM
         cpu.decode_cache[4].tag = 0x1000_2008; // XIP
         cpu.decode_cache[6].tag = 0x2000_300C; // SRAM
-        let regions = crate::bus::invalidation_regions::ROM
-            | crate::bus::invalidation_regions::XIP;
+        let regions = crate::bus::invalidation_regions::ROM | crate::bus::invalidation_regions::XIP;
         cpu.invalidate_decode_cache_regions(regions);
         assert_eq!(cpu.decode_cache[2].tag, u32::MAX);
         assert_eq!(cpu.decode_cache[4].tag, u32::MAX);
@@ -12629,7 +12620,9 @@ mod stage4_lib_residue_v2 {
     fn load_image_unknown_top_nibble_drops_silently() {
         let mut emu = Emulator::new(Config::default());
         let data = [0xDEu8, 0xAD, 0xBE, 0xEF];
-        for top in [0x3u32, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF] {
+        for top in [
+            0x3u32, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF,
+        ] {
             emu.load_image(top << 28, &data);
         }
         // ROM bytes untouched.
@@ -13088,8 +13081,7 @@ mod stage6_periph_long_tail {
     mod uart {
         use super::tree;
         use crate::peripherals::uart::{
-            UART_INT_TX, UARTCR, UARTDR, UARTIBRD, UARTIFLS, UARTIMSC, UARTLCR_H, UARTRIS,
-            UartRegs,
+            UART_INT_TX, UARTCR, UARTDR, UARTIBRD, UARTIFLS, UARTIMSC, UARTLCR_H, UARTRIS, UartRegs,
         };
 
         const IRQ: u32 = 20;
@@ -13144,7 +13136,11 @@ mod stage6_periph_long_tail {
             }
             // Drain everything. lvl=0 <= thresh=2 → TXIS latches.
             u.tick(100, &tree(), &mut irqs);
-            assert_ne!(u.read32(UARTRIS) & UART_INT_TX, 0, "TXIS must latch on drain");
+            assert_ne!(
+                u.read32(UARTRIS) & UART_INT_TX,
+                0,
+                "TXIS must latch on drain"
+            );
             assert_ne!(irqs & (1u32 << IRQ), 0, "NVIC fire on TXIS");
         }
 
@@ -13376,9 +13372,7 @@ mod stage6_periph_long_tail {
 
     mod pwm {
         use super::tree;
-        use crate::peripherals::pwm::{
-            CSR_EN, EN, INTR, PWM_SLICE_COUNT, PwmRegs, SLICE_STRIDE,
-        };
+        use crate::peripherals::pwm::{CSR_EN, EN, INTR, PWM_SLICE_COUNT, PwmRegs, SLICE_STRIDE};
 
         const IRQ: u32 = 4;
 
@@ -13845,13 +13839,13 @@ mod stage8_lib_residue {
 
 #[cfg(test)]
 mod stage9_residue {
-    use crate::{Config, Emulator};
     #[cfg(all(
         feature = "threading",
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
     use crate::EmulatorBuilder;
+    use crate::{Config, Emulator};
 
     // ============================================================
     // lib.rs §1
@@ -14618,7 +14612,10 @@ mod stage10_lib_precision {
             || emu.bus.nvics[0].is_pending(8)
             || emu.bus.nvics[0].is_pending(9)
             || emu.bus.nvics[0].is_pending(10);
-        assert!(routed, "PIO INT0/INT1 INTF should route to NVIC IRQ pending");
+        assert!(
+            routed,
+            "PIO INT0/INT1 INTF should route to NVIC IRQ pending"
+        );
     }
 
     // ------------------- line 886: PIO0 SM0 max-PC tracker advance -------------------

@@ -507,6 +507,11 @@ impl PowmanRegs {
         ((self.intr & self.inte) | self.intf) & INT_TIMER_BIT != 0
     }
 
+    /// The timer stands still.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.timer & TIMER_RUN_BIT == 0
+    }
+
     /// Advance AON COUNT by `sys_clks` sys-clocks and, if the alarm
     /// fires, return the NVIC raise mask. Caller folds the mask into
     /// [`Bus::raise_irqs_u64`].

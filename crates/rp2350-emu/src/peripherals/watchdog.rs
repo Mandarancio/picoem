@@ -92,6 +92,10 @@ impl WatchdogRegs {
         }
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.ctrl & CTRL_ENABLE_BIT != 0
+    }
+
     /// Advance one tick from the watchdog clock generator.
     #[must_use]
     pub fn tick(&mut self) -> bool {
