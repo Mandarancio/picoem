@@ -111,6 +111,8 @@ const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
 const ABRT_10ADDR1_NOACK: u32 = 1 << 2;
 /// TX_ABRT reason bit for a byte that the device did not take.
 const ABRT_TXDATA_NOACK: u32 = 1 << 3;
+/// The arbitration was lost.
+const ARB_LOST: u32 = 1 << 12;
 
 pub struct I2cRegs {
     con: u32,
@@ -381,6 +383,7 @@ impl I2cRegs {
         let why = match reply {
             I2cReply::Nobody => ABRT_7B_ADDR_NOACK,
             I2cReply::Refused => ABRT_TXDATA_NOACK,
+            I2cReply::Lost => ARB_LOST,
             I2cReply::Taken | I2cReply::Byte(_) => 0,
         };
         if let I2cReply::Byte(byte) = reply {

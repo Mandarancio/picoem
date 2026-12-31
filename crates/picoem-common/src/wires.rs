@@ -28,6 +28,9 @@ pub enum I2cReply {
     Nobody,
     /// The device did not acknowledge the byte.
     Refused,
+    /// The data line stayed low while the controller let it go: another one
+    /// is at it, or nothing pulls it up. The controller lets go of the bus.
+    Lost,
 }
 
 /// How an SPI puts a word on the wires.
