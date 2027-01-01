@@ -54,6 +54,7 @@
 
 use std::collections::VecDeque;
 
+use picoem_common::AdcHost;
 use picoem_common::clocks::ClockTree;
 
 use super::apply_alias_rmw;
@@ -149,6 +150,8 @@ pub struct AdcRegs {
     /// Monotonic conversion counter used to vary the deterministic
     /// sample pattern (low 8 bits per-channel).
     conversion_counter: u32,
+    /// The host gives the samples.
+    host: Option<AdcHost>,
     nvic_irq: u32,
 }
 
@@ -169,19 +172,43 @@ impl AdcRegs {
             adc_phase: 0,
             conversion_remaining: None,
             conversion_counter: 0,
+            host: None,
             nvic_irq,
         }
     }
 
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
+        let host = self.host.as_ref().map(|_| AdcHost::default());
         *self = Self::new(irq);
+        self.host = host;
     }
 
     /// Current FIFO occupancy. Useful for bus-level integration tests
     /// that verify the narrow-dispatch path doesn't double-pop.
     pub fn fifo_len(&self) -> usize {
         self.fifo.len()
+    }
+
+    /// From now on the host gives the sample of each conversion, and `DIV`
+    /// counts.
+    pub fn wire(&mut self) {
+        self.host = Some(AdcHost::default());
+    }
+
+    /// The channel of a conversion that has begun, once.
+    pub fn order(&mut self) -> Option<u32> {
+        self.conversion_remaining?;
+        let channel = self.ainsel();
+        let host = self.host.as_mut()?;
+        (!std::mem::replace(&mut host.asked, true)).then_some(channel)
+    }
+
+    /// What that conversion gives, 12 bits.
+    pub fn done(&mut self, sample: u16) {
+        if let Some(host) = &mut self.host {
+            host.sample = Some(sample.min(0xFFF));
+        }
     }
 
     /// True iff no conversion is running and the FIFO is empty
@@ -262,7 +289,8 @@ impl AdcRegs {
     /// (level IRQ edge should re-route).
     fn complete_conversion(&mut self) -> bool {
         let ch = self.ainsel();
-        let sample = self.make_sample(ch);
+        let given = self.host.as_mut().and_then(AdcHost::take);
+        let sample = given.unwrap_or_else(|| self.make_sample(ch));
         self.last_sample = sample;
         self.conversion_counter = self.conversion_counter.wrapping_add(1);
         self.cs |= CS_READY;
@@ -279,6 +307,14 @@ impl AdcRegs {
         }
         // START_ONCE is auto-cleared after one conversion; START_MANY
         // keeps going until firmware clears it.
+        let rrobin = (self.cs & CS_RROBIN_MASK) >> CS_RROBIN_SHIFT;
+        if given.is_some() && rrobin != 0 {
+            let mut next = (ch + 1) % 5;
+            while rrobin & (1 << next) == 0 {
+                next = (next + 1) % 5;
+            }
+            self.cs = (self.cs & !CS_AINSEL_MASK) | (next << CS_AINSEL_SHIFT);
+        }
         self.cs &= !CS_START_ONCE;
         self.conversion_remaining = None;
         fifo_edge
@@ -310,6 +346,13 @@ impl AdcRegs {
             return;
         }
         let should_start = (self.cs & (CS_START_ONCE | CS_START_MANY)) != 0;
+        let once = (self.cs & CS_START_ONCE) != 0;
+        let div = self.div;
+        if let Some(host) = self.host.as_mut().filter(|_| should_start) {
+            if !host.starts(once, div) {
+                return;
+            }
+        }
         if should_start {
             self.conversion_remaining = Some(CONVERSION_ADC_TICKS);
             // READY clears for the duration of the conversion.
@@ -395,6 +438,9 @@ impl AdcRegs {
                     // EN 1->0: ADC powers down. Abort any in-flight
                     // conversion and clear READY (ADC off → not ready).
                     self.conversion_remaining = None;
+                    if let Some(host) = &mut self.host {
+                        host.take();
+                    }
                     self.cs &= !CS_READY;
                 }
                 self.maybe_start();
@@ -482,8 +528,17 @@ impl AdcRegs {
         while self.adc_phase >= sys_hz {
             self.adc_phase -= sys_hz;
             // Re-arm on START_MANY after a prior conversion committed.
+            if let Some(host) = &mut self.host {
+                host.tick();
+            }
             self.maybe_start();
+            let waits = self.host.as_ref().is_some_and(|host| host.sample.is_none());
+            
             if let Some(rem) = self.conversion_remaining.as_mut() {
+                if *rem == 1 && waits {
+                    // The host has not said yet.
+                    break;
+                }
                 if *rem > 1 {
                     *rem -= 1;
                 } else {
@@ -899,5 +954,49 @@ mod tests {
             CS_READY,
             "edge detection must work through alias RMW"
         );
+    }
+
+    // --- Samples from the host --------------------------------------------
+
+    #[test]
+    fn the_host_gives_the_samples() {
+        let mut a = AdcRegs::new(ADC_IRQ);
+        let mut irqs = 0u32;
+        a.wire();
+        a.write32(CS, CS_EN | CS_START_ONCE | (2 << CS_AINSEL_SHIFT), 0, &mut irqs);
+        // It waits for as long as the host takes.
+        a.tick(5000, &default_tree(), &mut irqs);
+        assert_eq!(a.cs & CS_READY, 0);
+        assert_eq!(a.order(), Some(2));
+        assert_eq!(a.order(), None);
+        a.done(1234);
+        a.tick(10, &default_tree(), &mut irqs);
+        assert_eq!((a.cs & CS_READY, a.read32(RESULT)), (CS_READY, 1234));
+        a.reset();
+        a.write32(CS, CS_EN | CS_START_ONCE, 0, &mut irqs);
+        assert_eq!(a.order(), Some(0), "a reset leaves the wires");
+    }
+
+    #[test]
+    fn free_running_keeps_the_pace_and_goes_round() {
+        let mut a = AdcRegs::new(ADC_IRQ);
+        let mut irqs = 0u32;
+        a.wire();
+        // 48 MHz / 4800 is 10 kHz.
+        a.write32(DIV, 4799 << 8, 0, &mut irqs);
+        a.write32(FCS, FCS_EN, 0, &mut irqs);
+        a.write32(CS, CS_EN | CS_START_MANY | (0b101 << CS_RROBIN_SHIFT), 0, &mut irqs);
+        let tree = default_tree();
+        let mut channels = Vec::new();
+        for _ in 0..tree.sys_clk_hz / 1000 / 50 {
+            if let Some(channel) = a.order() {
+                channels.push(channel);
+                a.done(100 + channel as u16);
+                assert!(a.read32(FIFO) & !0xFFF == 0);
+            }
+            a.tick(50, &tree, &mut irqs);
+        }
+        assert!((9..=11).contains(&channels.len()), "{channels:?} in 1 ms");
+        assert!(channels.chunks_exact(2).all(|two| two == [0, 2]), "{channels:?}");
     }
 }

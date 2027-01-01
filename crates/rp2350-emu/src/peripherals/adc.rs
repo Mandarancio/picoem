@@ -30,6 +30,7 @@
 
 use std::collections::VecDeque;
 
+use picoem_common::AdcHost;
 use picoem_common::clocks::{ClockTree, RP2350_ADC_CLK_HZ};
 
 use crate::irq::IRQ_ADC_IRQ_FIFO;
@@ -61,9 +62,9 @@ pub const CS_READY: u32 = 1 << 8;
 pub const CS_ERR: u32 = 1 << 9;
 pub const CS_ERR_STICKY: u32 = 1 << 10;
 const CS_AINSEL_SHIFT: u32 = 12;
-const CS_AINSEL_MASK: u32 = 0x7 << CS_AINSEL_SHIFT;
+const CS_AINSEL_MASK: u32 = 0xF << CS_AINSEL_SHIFT;
 const CS_RROBIN_SHIFT: u32 = 16;
-const CS_RROBIN_MASK: u32 = 0x1F << CS_RROBIN_SHIFT;
+const CS_RROBIN_MASK: u32 = 0x1FF << CS_RROBIN_SHIFT;
 
 const CS_WRITE_MASK: u32 = CS_EN
     | CS_TS_EN
@@ -117,6 +118,8 @@ pub struct AdcRegs {
     adc_phase: u64,
     conversion_remaining: Option<u32>,
     conversion_counter: u32,
+    /// The host gives the samples.
+    host: Option<AdcHost>,
     nvic_irq: u32,
 }
 
@@ -135,17 +138,41 @@ impl AdcRegs {
             adc_phase: 0,
             conversion_remaining: None,
             conversion_counter: 0,
+            host: None,
             nvic_irq,
         }
     }
 
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
+        let host = self.host.as_ref().map(|_| AdcHost::default());
         *self = Self::new(irq);
+        self.host = host;
     }
 
     pub fn fifo_len(&self) -> usize {
         self.fifo.len()
+    }
+
+    /// From now on the host gives the sample of each conversion, and `DIV`
+    /// counts.
+    pub fn wire(&mut self) {
+        self.host = Some(AdcHost::default());
+    }
+
+    /// The channel of a conversion that has begun, once.
+    pub fn order(&mut self) -> Option<u32> {
+        self.conversion_remaining?;
+        let channel = self.ainsel();
+        let host = self.host.as_mut()?;
+        (!std::mem::replace(&mut host.asked, true)).then_some(channel)
+    }
+
+    /// What that conversion gives, 12 bits.
+    pub fn done(&mut self, sample: u16) {
+        if let Some(host) = &mut self.host {
+            host.sample = Some(sample.min(0xFFF));
+        }
     }
 
     /// True iff no conversion is running and the FIFO is empty.
@@ -219,8 +246,10 @@ impl AdcRegs {
     /// Fire a single completed conversion.
     fn complete_conversion(&mut self) -> bool {
         let ch = self.ainsel();
-        let raw = self.make_sample(ch);
-        let hw_word = Self::hw_fifo_word(ch, raw);
+        let given = self.host.as_mut().and_then(AdcHost::take);
+        let raw = given.unwrap_or_else(|| self.make_sample(ch));
+        // The chip has no channel in the word; the made-up samples do.
+        let hw_word = given.unwrap_or_else(|| Self::hw_fifo_word(ch, raw));
         // RESULT register holds the raw 12-bit sample (datasheet §12.4.2).
         self.last_sample = raw;
         self.conversion_counter = self.conversion_counter.wrapping_add(1);
@@ -240,9 +269,9 @@ impl AdcRegs {
         let rrobin = (self.cs & CS_RROBIN_MASK) >> CS_RROBIN_SHIFT;
         if rrobin != 0 {
             let current = ch;
-            let mut next = (current + 1) % 5; // 5 ADC channels on RP2350
+            let mut next = (current + 1) % 9; // 5 channels, or 8 and the sensor
             while rrobin & (1 << next) == 0 {
-                next = (next + 1) % 5;
+                next = (next + 1) % 9;
             }
             self.cs = (self.cs & !CS_AINSEL_MASK) | (next << CS_AINSEL_SHIFT);
         }
@@ -275,6 +304,13 @@ impl AdcRegs {
             return;
         }
         let should_start = (self.cs & (CS_START_ONCE | CS_START_MANY)) != 0;
+        let once = (self.cs & CS_START_ONCE) != 0;
+        let div = self.div;
+        if let Some(host) = self.host.as_mut().filter(|_| should_start) {
+            if !host.starts(once, div) {
+                return;
+            }
+        }
         if should_start {
             self.conversion_remaining = Some(CONVERSION_ADC_TICKS);
             self.cs &= !CS_READY;
@@ -335,6 +371,9 @@ impl AdcRegs {
                     self.cs |= CS_READY;
                 } else if en_before && !en_after {
                     self.conversion_remaining = None;
+                    if let Some(host) = &mut self.host {
+                        host.take();
+                    }
                     self.cs &= !CS_READY;
                 }
                 self.maybe_start();
@@ -413,8 +452,17 @@ impl AdcRegs {
         let mut fired = false;
         while self.adc_phase >= sys_hz {
             self.adc_phase -= sys_hz;
+            if let Some(host) = &mut self.host {
+                host.tick();
+            }
             self.maybe_start();
+            let waits = self.host.as_ref().is_some_and(|host| host.sample.is_none());
+            
             if let Some(rem) = self.conversion_remaining.as_mut() {
+                if *rem == 1 && waits {
+                    // The host has not said yet.
+                    break;
+                }
                 if *rem > 1 {
                     *rem -= 1;
                 } else {
@@ -598,5 +646,49 @@ mod tests {
         let mut irqs = 0u64;
         a.write32(DIV, 0x0012_3456, 0, &mut irqs);
         assert_eq!(a.read32(DIV), 0x0012_3456);
+    }
+
+    // --- Samples from the host --------------------------------------------
+
+    #[test]
+    fn the_host_gives_the_samples() {
+        let mut a = AdcRegs::new(ADC_IRQ);
+        let mut irqs = 0u64;
+        a.wire();
+        a.write32(CS, CS_EN | CS_START_ONCE | (2 << CS_AINSEL_SHIFT), 0, &mut irqs);
+        // It waits for as long as the host takes.
+        a.tick(5000, &default_tree(), &mut irqs);
+        assert_eq!(a.cs & CS_READY, 0);
+        assert_eq!(a.order(), Some(2));
+        assert_eq!(a.order(), None);
+        a.done(1234);
+        a.tick(10, &default_tree(), &mut irqs);
+        assert_eq!((a.cs & CS_READY, a.read32(RESULT)), (CS_READY, 1234));
+        a.reset();
+        a.write32(CS, CS_EN | CS_START_ONCE, 0, &mut irqs);
+        assert_eq!(a.order(), Some(0), "a reset leaves the wires");
+    }
+
+    #[test]
+    fn free_running_keeps_the_pace_and_goes_round() {
+        let mut a = AdcRegs::new(ADC_IRQ);
+        let mut irqs = 0u64;
+        a.wire();
+        // 48 MHz / 4800 is 10 kHz.
+        a.write32(DIV, 4799 << 8, 0, &mut irqs);
+        a.write32(FCS, FCS_EN, 0, &mut irqs);
+        a.write32(CS, CS_EN | CS_START_MANY | (0b101 << CS_RROBIN_SHIFT), 0, &mut irqs);
+        let tree = default_tree();
+        let mut channels = Vec::new();
+        for _ in 0..tree.sys_clk_hz / 1000 / 50 {
+            if let Some(channel) = a.order() {
+                channels.push(channel);
+                a.done(100 + channel as u16);
+                assert!(a.read32(FIFO) & !0xFFF == 0);
+            }
+            a.tick(50, &tree, &mut irqs);
+        }
+        assert!((9..=11).contains(&channels.len()), "{channels:?} in 1 ms");
+        assert!(channels.chunks_exact(2).all(|two| two == [0, 2]), "{channels:?}");
     }
 }

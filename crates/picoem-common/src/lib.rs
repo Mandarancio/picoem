@@ -28,7 +28,7 @@ pub use self::divider::Divider;
 pub use self::fifo::Fifo;
 pub use self::i2c::I2cDevice;
 pub use self::uart::{UartFrame, uart_pins};
-pub use self::wires::{I2cOrder, I2cReply, SpiFrame, SpiPins, i2c_pins, spi_pins};
+pub use self::wires::{AdcHost, I2cOrder, I2cReply, SpiFrame, SpiPins, i2c_pins, spi_pins};
 pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE};
 pub use self::pacer::Pacer;
 pub use self::pacer::{PacerSnapshot, PacerStats};

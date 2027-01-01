@@ -73,3 +73,43 @@ pub fn i2c_pins(n: usize, functions: u64) -> (u64, u64) {
     let data = 0x1111_1111_1111 << (2 * n);
     (functions & data, functions & data << 1)
 }
+
+/// The analog converter as far as the host is its wires: it gives the sample
+/// of each conversion, which waits for that.
+#[derive(Debug, Clone, Default)]
+pub struct AdcHost {
+    /// The sample of the conversion that runs.
+    pub sample: Option<u16>,
+    /// The host knows of that conversion.
+    pub asked: bool,
+    /// Clocks until the next one may begin by itself, in parts of 256.
+    wait: u32,
+}
+
+impl AdcHost {
+    /// Ends the conversion and gives its sample.
+    pub fn take(&mut self) -> Option<u16> {
+        self.asked = false;
+        self.sample.take()
+    }
+
+    /// Whether a conversion may begin now; by itself only at the pace that
+    /// `div` sets.
+    pub fn starts(&mut self, once: bool, div: u32) -> bool {
+        if once {
+            return true;
+        }
+        if self.wait >= 256 {
+            return false;
+        }
+        if div != 0 {
+            self.wait += div + 256;
+        }
+        true
+    }
+
+    /// One clock of the converter.
+    pub fn tick(&mut self) {
+        self.wait = self.wait.saturating_sub(256);
+    }
+}

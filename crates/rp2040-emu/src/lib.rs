@@ -1430,10 +1430,23 @@ impl Emulator {
     /// each transfer with `i2c_order` and `spi_order` and tells its end. Serial
     /// runtime only.
     pub fn wire_buses(&mut self) {
+        self.bus.adc.wire();
         for n in 0..2 {
             self.i2c(n).wire();
             self.spi(n).wire();
         }
+    }
+
+    /// The channel of an analog conversion that has begun: the host has the
+    /// voltage of that time, and the conversion waits for it. After `wire_buses`.
+    pub fn adc_order(&mut self) -> Option<u32> {
+        self.bus.adc.order()
+    }
+
+    /// What the conversion gives, 0 to 4095.
+    pub fn adc_done(&mut self, sample: u16) {
+        self.stirred = true;
+        self.bus.adc.done(sample);
     }
 
     /// The next byte of I2C `n` for the wires, once the one before is through.
