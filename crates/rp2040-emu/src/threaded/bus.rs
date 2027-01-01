@@ -1039,7 +1039,7 @@ impl DividerLocal {
 
 fn sysinfo_read(offset: u32) -> u32 {
     match offset {
-        0x000 => 0x0000_0001, // CHIP_ID placeholder
+        0x000 => 0x2000_2927, // CHIP_ID: an RP2040 B2 of Raspberry Pi
         0x004 => 0x0000_0000, // PLATFORM
         _ => 0,
     }
@@ -2061,12 +2061,12 @@ mod tests {
         let (_shared, mut b0) = fresh_worker(0);
         // Release SYSINFO (bit 0) so the dispatch reaches sysinfo_read.
         b0.write32(0x4000_C000 + 0x3000, 0x1);
-        assert_eq!(b0.read32(0x4000_0000), 0x0000_0001); // CHIP_ID
+        assert_eq!(b0.read32(0x4000_0000), 0x2000_2927); // CHIP_ID
         assert_eq!(b0.read32(0x4000_0004), 0x0000_0000); // PLATFORM
         assert_eq!(b0.read32(0x4000_0010), 0); // unmapped offset
         // Writes are read-only no-ops — must not raise a fault.
         b0.write32(0x4000_0000, 0xDEAD_BEEF);
-        assert_eq!(b0.read32(0x4000_0000), 0x0000_0001);
+        assert_eq!(b0.read32(0x4000_0000), 0x2000_2927);
     }
 
     /// Unmapped APB base falls through to the legacy HashMap; writes

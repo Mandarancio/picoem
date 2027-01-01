@@ -406,6 +406,8 @@ impl Emulator {
         self.bus.i2c0.reset();
         self.bus.i2c1.reset();
         self.bus.adc.reset();
+        self.bus.usb.reset();
+        self.bus.ssi = Default::default();
         self.bus.pwm.reset();
         self.bus.dma.reset();
         self.bus.irq_pending = 0;
@@ -1498,6 +1500,12 @@ impl Emulator {
         [&mut self.bus.i2c0, &mut self.bus.i2c1][n].attach(device);
     }
 
+    /// Puts `plug` into the USB port, or empties it. Not modelled by the
+    /// threaded runtime: there nothing happens on the bus.
+    pub fn plug_usb(&mut self, plug: Option<picoem_common::UsbPlug>) {
+        self.bus.usb.plug(plug);
+    }
+
     /// Both cores wait for an interrupt or an event, or are halted.
     pub fn is_asleep(&self) -> bool {
         (0..2).all(|i| self.cores[i].is_halted() || self.bus.wfe_waiting[i])
@@ -1519,6 +1527,7 @@ impl Emulator {
             let clocks = limit
                 .saturating_sub(self.clock.cycles)
                 .min(self.bus.pwm.next_edge())
+                .min(self.bus.usb.next_event(self.bus.clock_tree.sys_clk_hz))
                 .min(1 << 24) as u32;
             self.step_quantum = clocks.max(usual);
         }

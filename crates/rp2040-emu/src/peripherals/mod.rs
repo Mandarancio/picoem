@@ -45,6 +45,7 @@ pub mod i2c;
 pub mod psram;
 pub mod pwm;
 pub mod spi;
+pub mod ssi;
 pub mod timer;
 pub mod uart;
 pub mod watchdog_tick;

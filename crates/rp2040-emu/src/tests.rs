@@ -5031,7 +5031,7 @@ mod stage2_bus_coverage {
         assert_eq!(bus.read16(XIP_CTRL_BASE + 0x4), 0x1234);
 
         // SSI byte / halfword reads cover the non-word widths.
-        assert_eq!(bus.read8(SSI_BASE + 0x28) & 0x5, 0x5);
+        assert_eq!(bus.read8(SSI_BASE + 0x28), 0x6);
 
         // XIP flash byte / halfword after load.
         bus.load_flash(&[0xDE, 0xAD, 0xBE, 0xEF]);
@@ -5281,7 +5281,7 @@ mod stage2_bus_coverage {
     fn sysinfo_read_covers_chip_id_platform_and_default() {
         let mut bus = Bus::new();
         let chip_id = bus.read32(0x4000_0000);
-        assert_eq!(chip_id, 0x0000_0001);
+        assert_eq!(chip_id, 0x2000_2927);
         let platform = bus.read32(0x4000_0004);
         assert_eq!(platform, 0);
         // Unknown offset → 0.
@@ -5447,11 +5447,11 @@ mod stage2_bus_coverage {
         assert_eq!(bus.read16(0x1000_0001), 0x7766);
     }
 
-    /// SSI read at offset 0x28 returns pattern 0x05.
+    /// SSI read at offset 0x28 returns TFE and TFNF, and not BUSY.
     #[test]
     fn ssi_sr_read_returns_flags() {
         let mut bus = Bus::new();
-        assert_eq!(bus.read32(SSI_BASE + 0x28) & 0x5, 0x5);
+        assert_eq!(bus.read32(SSI_BASE + 0x28), 0x6);
         // Other SSI offsets default to 0.
         let _ = bus.read32(SSI_BASE);
     }
@@ -14176,7 +14176,7 @@ mod stage9_residue {
             n.set_pending(i);
         }
         // Clear at boundary IRQ_COUNT (the smallest invalid index for
-        // RP2040 — bits beyond IRQ_COUNT are RAZ/WI on real silicon).
+        // RP2040).
         n.clear_pending(crate::irq::IRQ_COUNT as u8);
         // No-op — every previously-set bit is still pending.
         for i in 0..crate::irq::IRQ_COUNT as u8 {

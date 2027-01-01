@@ -42,6 +42,7 @@ use crate::irq::{
 };
 use crate::memory::{FLASH_SIZE, Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
 use crate::peripherals::adc::AdcRegs;
+use picoem_common::usb::UsbCtrl;
 use crate::peripherals::i2c::I2cRegs;
 use crate::peripherals::pwm::PwmRegs;
 use crate::peripherals::spi::SpiRegs;
@@ -69,6 +70,7 @@ pub const RESETS_BASE: u32 = 0x4000_C000;
 pub const PSM_BASE: u32 = 0x4001_0000;
 pub const IO_BANK0_BASE: u32 = 0x4001_4000;
 pub const IO_QSPI_BASE: u32 = 0x4001_8000;
+const GPIO_QSPI_SS_CTRL: u32 = 0x0C;
 pub const PADS_BANK0_BASE: u32 = 0x4001_C000;
 pub const PADS_QSPI_BASE: u32 = 0x4002_0000;
 pub const XOSC_BASE: u32 = 0x4002_4000;
@@ -195,6 +197,7 @@ fn pio_read_rp2040(pio: &mut PioBlock, offset: u32) -> u32 {
 /// covering 12 channels + global registers + debug aliases). Phase 4
 /// (HLD V7 §5.6) enables the full DMA model.
 pub const DMA_BASE: u32 = 0x5000_0000;
+pub use picoem_common::usb::{USBCTRL_DPRAM_BASE, USBCTRL_REGS_BASE};
 
 /// XIP SRAM size (16 KB on RP2040 — the cache RAM exposed as scratch).
 pub const XIP_SRAM_SIZE: usize = 16 * 1024;
@@ -329,6 +332,7 @@ pub struct Bus {
     xip_ctrl_regs: HashMap<u32, u32>,
     /// SSI register backing store (stub).
     ssi_regs: HashMap<u32, u32>,
+    pub(crate) ssi: crate::peripherals::ssi::Ssi,
     /// Catch-all APB peripheral register backing store for blocks we
     /// don't model in detail (PSM / BUSCTRL / SYSCFG / IO_QSPI / PADS_QSPI /
     /// UART / SPI / I2C / ADC / PWM / TIMER / WATCHDOG / RTC / VREG / TBMAN).
@@ -363,6 +367,8 @@ pub struct Bus {
     /// Runs on `clk_adc` (48 MHz nominal) via a fixed-point accumulator
     /// scaling from `clk_sys`. Reset-gated on RESETS bit 0.
     pub(crate) adc: AdcRegs,
+    /// USB, with what is plugged in there. Not in the threaded runtime.
+    pub(crate) usb: UsbCtrl,
     /// PWM — 8-slice block at 0x4005_0000 (Phase 3 — HLD V7 §5.3).
     /// Phase 3 cadence: CTR += 1 per sys_clk on enabled slices (DIV
     /// ignored); wrap latches `INTR[slice]` and routes `PWM_IRQ_WRAP`.
@@ -503,6 +509,7 @@ impl Bus {
             xip_sram: Box::new([0u8; XIP_SRAM_SIZE]),
             xip_ctrl_regs: HashMap::new(),
             ssi_regs: HashMap::new(),
+            ssi: Default::default(),
             peripheral_regs: HashMap::new(),
             pio: [PioBlock::new(), PioBlock::new()],
             watchdog_tick: WatchdogTickRegs::new(),
@@ -514,6 +521,7 @@ impl Bus {
             i2c0: I2cRegs::new(IRQ_I2C0_IRQ),
             i2c1: I2cRegs::new(IRQ_I2C1_IRQ),
             adc: AdcRegs::new(IRQ_ADC_IRQ_FIFO),
+            usb: UsbCtrl::new(crate::irq::IRQ_USBCTRL_IRQ),
             pwm: PwmRegs::new(IRQ_PWM_IRQ_WRAP),
             dma: Dma::new(),
             irq_pending: 0,
@@ -910,6 +918,8 @@ impl Bus {
             I2C0_BASE => self.i2c0.read32(offset),
             I2C1_BASE => self.i2c1.read32(offset),
             ADC_BASE => self.adc.read32(offset),
+            USBCTRL_REGS_BASE => self.usb.read32(offset),
+            USBCTRL_DPRAM_BASE => self.usb.read_dpram(offset & !3, 4),
             PWM_BASE => self.pwm.read32(offset),
             _ => *self.peripheral_regs.get(&canonical).unwrap_or(&0),
         }
@@ -931,7 +941,12 @@ impl Bus {
                     self.recompute_clock_tree();
                 }
             }
-            RESETS_BASE => self.resets.write32(offset, val, alias),
+            RESETS_BASE => {
+                self.resets.write32(offset, val, alias);
+                if peripheral_dispatch::is_held_in_reset(self, USBCTRL_REGS_BASE) {
+                    self.usb.reset();
+                }
+            }
             XOSC_BASE => self.xosc_regs.write32(offset, val, alias),
             PLL_SYS_BASE => {
                 let old_regs = self.pll_sys_regs;
@@ -980,6 +995,12 @@ impl Bus {
             I2C0_BASE => self.i2c0.write32(offset, val, alias, &mut self.irq_pending),
             I2C1_BASE => self.i2c1.write32(offset, val, alias, &mut self.irq_pending),
             ADC_BASE => self.adc.write32(offset, val, alias, &mut self.irq_pending),
+            USBCTRL_REGS_BASE => {
+                let mut irqs = 0;
+                self.usb.write32(offset, val, alias, &mut irqs);
+                self.irq_pending |= irqs as u32;
+            }
+            USBCTRL_DPRAM_BASE => self.usb.write_dpram(offset & !3, val, 4),
             PWM_BASE => self.pwm.write32(offset, val, alias, &mut self.irq_pending),
             _ => {
                 // Catch-all: store with alias semantics so firmware round-trips.
@@ -992,13 +1013,18 @@ impl Bus {
                     _ => val,
                 };
                 self.peripheral_regs.insert(canonical, new);
+                if canonical == IO_QSPI_BASE + GPIO_QSPI_SS_CTRL {
+                    let (now, hz) = (self.master_cycle, self.clock_tree.sys_clk_hz);
+                    let is_other = self.ssi.select(new, now, hz, self.memory.flash_mut());
+                    self.flash_changes(is_other);
+                }
             }
         }
     }
 
     fn sysinfo_read(&self, offset: u32) -> u32 {
         match offset {
-            0x000 => 0x0000_0001, // CHIP_ID: RP2040 manufacturer (placeholder)
+            0x000 => 0x2000_2927, // CHIP_ID: an RP2040 B2 of Raspberry Pi
             0x004 => 0x0000_0000, // PLATFORM
             _ => 0,
         }
@@ -1019,16 +1045,24 @@ impl Bus {
         self.xip_ctrl_regs.insert(offset, val);
     }
 
-    fn ssi_read(&self, offset: u32) -> u32 {
-        // SSI_SR (offset 0x28) is polled frequently; report TFE|BF set so
-        // firmware transmit-wait loops terminate. Other regs return 0.
-        match offset {
-            0x28 => 0x04 | 0x01, // TFE | BUSY-cleared
-            _ => *self.ssi_regs.get(&offset).unwrap_or(&0),
+    fn ssi_read(&mut self, offset: u32) -> u32 {
+        let hz = self.clock_tree.sys_clk_hz;
+        let flash = self.memory.flash_mut();
+        let (value, is_other) = self.ssi.read(offset, self.master_cycle, hz, flash);
+        self.flash_changes(is_other);
+        value.unwrap_or_else(|| *self.ssi_regs.get(&offset).unwrap_or(&0))
+    }
+
+    /// What was decoded of the flash holds no more.
+    fn flash_changes(&mut self, is_other: bool) {
+        if is_other {
+            self.pending_invalidation_regions |= invalidation_regions::XIP;
         }
     }
 
     fn ssi_write(&mut self, offset: u32, val: u32) {
+        self.ssi
+            .write(offset, val, self.master_cycle, self.memory.flash());
         self.ssi_regs.insert(offset, val);
     }
 
@@ -1793,6 +1827,7 @@ impl Bus {
             && self.i2c0.is_idle()
             && self.i2c1.is_idle()
             && self.adc.is_idle()
+            && self.usb.is_off()
             && self.pwm.is_idle()
             && self.dma.is_idle()
     }
@@ -1807,6 +1842,7 @@ impl Bus {
             && self.spi0.is_idle()
             && self.spi1.is_idle()
             && self.adc.is_idle()
+            && self.usb.is_quiet()
     }
 
     /// True iff at least one PIO SM is enabled in either block, or any
@@ -1969,6 +2005,9 @@ impl Bus {
         // ADC: fixed-point clk_adc accumulator advances via tick.
         self.adc
             .tick(cycles, &self.clock_tree, &mut self.irq_pending);
+        let mut irqs = 0;
+        self.usb.tick(cycles, &self.clock_tree, &mut irqs);
+        self.irq_pending |= irqs as u32;
         // PWM: per-slice counter advance + wrap-IRQ latch.
         self.pwm
             .tick(cycles, &self.clock_tree, &mut self.irq_pending);
@@ -2618,47 +2657,16 @@ mod tests {
     }
 
     #[test]
-    fn nvic_high_bits_razwi() {
-        // RP2040 has 26 IRQ lines (bits 0..=25). Writes to ISER0/ICER0/
-        // ISPR0/ICPR0 with bits 26..31 set must be silently dropped on
-        // real silicon (RAZ/WI). Reads naturally RAZ since the field
-        // never has high bits set.
+    fn nvic_has_all_32_lines() {
+        // Software pends 26..=31, which nothing is connected to.
         let mut bus = Bus::new();
-        // ISER0: write all-ones, expect only the 26 implemented bits.
-        bus.write32(0xE000_E100, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E100), 0x03FF_FFFF);
-        // ICER0: with all 26 enable bits set, an all-ones write must
-        // clear them all (no high-bit residue gating the AND-NOT).
-        bus.write32(0xE000_E180, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E100), 0);
-        // ISPR0: same shape as ISER0 on the SET side.
-        bus.write32(0xE000_E200, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E200), 0x03FF_FFFF);
-        // ICPR0: same shape as ICER0 on the CLEAR side.
-        bus.write32(0xE000_E280, 0xFFFF_FFFF);
-        assert_eq!(bus.read32(0xE000_E200), 0);
-
-        // Force high bits into the field directly to exercise the
-        // clear-arm mask: without `val & IRQ_LINE_MASK` on the ICER0/
-        // ICPR0 arms, an all-ones write would clear the high bits too.
-        bus.nvics[0].enabled = 0xFFFF_FFFF;
-        bus.write32(0xE000_E180, 0xFFFF_FFFF); // ICER0 — should clear only bits 0..25
-        assert_eq!(
-            bus.read32(0xE000_E100),
-            0xFC00_0000,
-            "ICER0 must mask val before clearing — high bits preserved"
-        );
-
-        bus.nvics[0].pending = 0xFFFF_FFFF;
-        bus.write32(0xE000_E280, 0xFFFF_FFFF); // ICPR0 — should clear only bits 0..25
-        assert_eq!(
-            bus.read32(0xE000_E200),
-            0xFC00_0000,
-            "ICPR0 must mask val before clearing — high bits preserved"
-        );
+        for (set, clear) in [(0xE000_E100, 0xE000_E180), (0xE000_E200, 0xE000_E280)] {
+            bus.write32(set, 0xFFFF_FFFF);
+            assert_eq!(bus.read32(set), 0xFFFF_FFFF);
+            bus.write32(clear, 0xFC00_0000);
+            assert_eq!(bus.read32(set), 0x03FF_FFFF);
+        }
     }
-
-    // ----- ADC + PWM bus integration (Phase 3) --------------------------
 
     #[test]
     fn adc_held_in_reset_returns_zero() {

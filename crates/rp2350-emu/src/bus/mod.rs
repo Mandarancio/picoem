@@ -668,7 +668,7 @@ impl Bus {
             sha256: Sha256Regs::new(),
             powman: PowmanRegs::new(),
             coresight_trace: CoresightTraceRegs::new(),
-            usbctrl: UsbCtrl::new(),
+            usbctrl: UsbCtrl::new(crate::irq::IRQ_USBCTRL_IRQ),
             warned_clk_enable_clear: std::collections::HashSet::new(),
             warned_addrs: std::collections::HashSet::new(),
             watchdog_reset_requested: false,

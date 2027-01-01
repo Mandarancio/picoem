@@ -64,13 +64,12 @@ pub const IRQ_I2C1_IRQ: u32 = 24;
 /// RTC alarm.
 pub const IRQ_RTC_IRQ: u32 = 25;
 
-/// Total number of RP2040 IRQ lines routed to the NVIC (0..=25).
-pub const IRQ_COUNT: u32 = 26;
+/// The lines of the NVIC. Nothing is connected to 26..=31, but software can
+/// pend them by ISPR (datasheet §2.3.2), which the SDK's USB serial port does.
+pub const IRQ_COUNT: u32 = 32;
 
-/// Bitmask of architecturally-implemented NVIC IRQ lines (bits 0..=25).
-/// Bits 26..31 are RAZ/WI on real silicon — apply this mask to writes
-/// that target ISER0/ICER0/ISPR0/ICPR0 to match that behaviour.
-pub const IRQ_LINE_MASK: u32 = (1 << IRQ_COUNT) - 1;
+/// The lines that ISER0/ICER0/ISPR0/ICPR0 have.
+pub const IRQ_LINE_MASK: u32 = u32::MAX;
 
 #[cfg(test)]
 mod tests {
@@ -78,7 +77,7 @@ mod tests {
 
     #[test]
     fn count_matches_datasheet_table_26() {
-        assert_eq!(IRQ_COUNT, 26);
+        assert_eq!(IRQ_COUNT, 32);
     }
 
     #[test]

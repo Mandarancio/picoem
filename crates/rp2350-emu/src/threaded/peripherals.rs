@@ -540,7 +540,7 @@ impl UsbState {
     /// Mirror `Bus::new()` — fresh stub in post-reset state.
     pub fn post_bootrom() -> Self {
         Self {
-            usbctrl: UsbCtrl::new(),
+            usbctrl: UsbCtrl::new(crate::irq::IRQ_USBCTRL_IRQ),
         }
     }
 }

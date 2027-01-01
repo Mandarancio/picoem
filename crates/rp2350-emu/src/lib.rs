@@ -793,6 +793,7 @@ impl Emulator {
                 .bus
                 .clocks_without_alarm()
                 .min(self.bus.pwm.next_edge())
+                .min(self.bus.usbctrl.next_event(self.bus.clock_tree.sys_clk_hz))
                 .min(limit.saturating_sub(self.clock.cycles))
                 .min(1 << 24) as u32;
             self.step_quantum = clocks.max(usual);

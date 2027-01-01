@@ -53,8 +53,8 @@ pub const PRIORITY_MASK: u8 = 0xC0;
 
 /// Cortex-M0+ NVIC.
 ///
-/// One bit per external IRQ line. RP2040 uses lines 0..=25; bits
-/// 26..=31 are unused and never asserted. Each field is word-wide so
+/// One bit per external IRQ line. Nothing is connected to lines 26..=31
+/// of an RP2040: only software pends them. Each field is word-wide so
 /// register-level read/write is a direct memory-to-MMIO mirror.
 #[derive(Clone, Copy)]
 pub struct Nvic {
@@ -93,8 +93,7 @@ impl Nvic {
     // --- Pending ----------------------------------------------------------
 
     /// Mark IRQ line `irq` as pending. No-op if
-    /// `irq >= crate::irq::IRQ_COUNT` — RP2040 routes only lines 0..=25
-    /// to the NVIC; bits 26..=31 are RAZ/WI on real silicon.
+    /// `irq >= crate::irq::IRQ_COUNT`.
     ///
     /// This is a set operation, not a toggle — level peripherals
     /// re-assert every cycle the condition holds, so repeated calls
@@ -124,9 +123,7 @@ impl Nvic {
 
     // --- Enable mask ------------------------------------------------------
 
-    /// Unmask IRQ line `irq`. No-op if `irq >= crate::irq::IRQ_COUNT`
-    /// — RP2040 routes only lines 0..=25 to the NVIC; bits 26..=31 are
-    /// RAZ/WI on real silicon.
+    /// Unmask IRQ line `irq`. No-op if `irq >= crate::irq::IRQ_COUNT`.
     #[inline]
     pub fn set_enabled(&mut self, irq: u8) {
         if (irq as u32) < crate::irq::IRQ_COUNT {
@@ -271,12 +268,10 @@ mod tests {
         let mut n = Nvic::new();
         n.set_pending(32);
         n.set_pending(255);
-        // RP2040 routes only lines 0..=25 — bits 26..=31 are RAZ/WI on
-        // real silicon, so the API must reject them too (not just the
-        // 32-line architectural ceiling).
-        n.set_pending(26);
-        n.set_pending(31);
         assert_eq!(n.pending, 0);
+        // Software may pend the lines that nothing is connected to.
+        n.set_pending(31);
+        assert_eq!(n.pending, 1 << 31);
     }
 
     #[test]
@@ -314,11 +309,9 @@ mod tests {
         let mut n = Nvic::new();
         n.set_enabled(32);
         n.set_enabled(200);
-        // Same RAZ/WI structural reason as set_pending — bits 26..=31
-        // must not latch even though they fit in the 32-bit register.
-        n.set_enabled(26);
-        n.set_enabled(31);
         assert_eq!(n.enabled, 0);
+        n.set_enabled(31);
+        assert_eq!(n.enabled, 1 << 31);
     }
 
     // --- Priority --------------------------------------------------------

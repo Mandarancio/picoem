@@ -17,11 +17,13 @@
 
 use super::{
     ADC_BASE, Bus, DMA_BASE, I2C0_BASE, I2C1_BASE, PWM_BASE, SPI0_BASE, SPI1_BASE, TIMER_BASE,
-    UART0_BASE, UART1_BASE, WATCHDOG_BASE,
+    UART0_BASE, UART1_BASE, USBCTRL_DPRAM_BASE, USBCTRL_REGS_BASE, WATCHDOG_BASE,
 };
 
 /// RESETS bit for the ADC peripheral (RP2040 datasheet §2.14 Table 26).
 pub const RESET_ADC: u8 = 0;
+/// RP2040 datasheet §2.14.
+pub const RESET_USBCTRL: u8 = 24;
 /// RESETS bit for the DMA peripheral (RP2040 datasheet §2.14 Table 26).
 /// Phase 4 (HLD V7 §5.6) — bit 2 gates the entire 12-channel DMA window.
 pub const RESET_DMA: u8 = 2;
@@ -70,6 +72,8 @@ pub static BASE_RESET_MAP: &[(u32, u8)] = &[
     (UART0_BASE, RESET_UART0),
     (UART1_BASE, RESET_UART1),
     (WATCHDOG_BASE, RESET_WATCHDOG),
+    (USBCTRL_REGS_BASE, RESET_USBCTRL),
+    (USBCTRL_DPRAM_BASE, RESET_USBCTRL),
 ];
 
 /// True iff the peripheral at `base` is currently held in RESETS.
