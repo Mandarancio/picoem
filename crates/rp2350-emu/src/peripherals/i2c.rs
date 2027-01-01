@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 
-use picoem_common::{I2cDevice, I2cOrder, I2cReply, clocks::ClockTree};
+use picoem_common::{I2cDevice, I2cOrder, I2cReply, I2cServed, clocks::ClockTree};
 
 use crate::dreq::{DREQ_I2C0_RX, DREQ_I2C0_TX};
 use crate::irq::IRQ_I2C0_IRQ;
@@ -70,6 +70,10 @@ const IC_CON_TX_EMPTY_CTRL: u32 = 1 << 8;
 const IC_CON_SPEED_MASK: u32 = 0b11 << 1;
 const IC_CON_10BIT_ADDR_MASTER: u32 = 1 << 4;
 const IC_CON_IC_SLAVE_DISABLE: u32 = 1 << 6;
+/// As a device: STOP_DET only for a transfer that was for us.
+const IC_CON_STOP_DET_IFADDRESSED: u32 = 1 << 7;
+/// As a device: a full RX FIFO holds the clock instead of losing bytes.
+const IC_CON_RX_FIFO_FULL_HLD_CTRL: u32 = 1 << 9;
 const IC_CON_IC_RESTART_EN: u32 = 1 << 5;
 
 // --- IC_DATA_CMD bits -------------------------------------------------
@@ -100,6 +104,7 @@ const STATUS_TFE: u32 = 1 << 2;
 const STATUS_RFNE: u32 = 1 << 3;
 const STATUS_RFF: u32 = 1 << 4;
 const STATUS_MST_ACTIVITY: u32 = 1 << 5;
+const STATUS_SLV_ACTIVITY: u32 = 1 << 6;
 
 /// DW_apb_i2c FIFO depth.
 pub const I2C_FIFO_DEPTH: usize = 16;
@@ -113,6 +118,10 @@ const ABRT_10ADDR1_NOACK: u32 = 1 << 2;
 const ABRT_TXDATA_NOACK: u32 = 1 << 3;
 /// The arbitration was lost.
 const ARB_LOST: u32 = 1 << 12;
+/// As a device: a read began while older bytes were in the TX FIFO.
+const ABRT_SLVFLUSH_TXFIFO: u32 = 1 << 13;
+/// In what `IC_DATA_CMD` reads: the first byte after the address.
+const FIRST_DATA_BYTE: u32 = 1 << 11;
 
 pub struct I2cRegs {
     con: u32,
@@ -144,6 +153,12 @@ pub struct I2cRegs {
     wired: bool,
     /// What it has taken and not told the end of.
     order: Option<I2cOrder>,
+    /// As a device: the transfer that is for us, whether it is a read.
+    served: Option<bool>,
+    /// The next byte is its first.
+    is_first: bool,
+    /// The firmware has been asked for the byte that the controller waits for.
+    asked: bool,
 }
 
 impl I2cRegs {
@@ -179,6 +194,9 @@ impl I2cRegs {
             device: None,
             wired: false,
             order: None,
+            served: None,
+            is_first: false,
+            asked: false,
             nvic_irq,
             dreq_tx,
             dreq_rx,
@@ -237,7 +255,11 @@ impl I2cRegs {
         let mut s = 0;
         if self.activity {
             s |= STATUS_ACTIVITY;
-            s |= STATUS_MST_ACTIVITY;
+            s |= if self.served.is_some() {
+                STATUS_SLV_ACTIVITY
+            } else {
+                STATUS_MST_ACTIVITY
+            };
         }
         if self.tx_fifo.len() < I2C_FIFO_DEPTH {
             s |= STATUS_TFNF;
@@ -348,7 +370,7 @@ impl I2cRegs {
 
     /// The next byte for the wires, once the one before is through.
     pub(crate) fn order(&mut self) -> Option<I2cOrder> {
-        if self.order.is_some() || !self.is_enabled() {
+        if self.order.is_some() || !self.is_enabled() || self.con & IC_CON_MASTER_MODE == 0 {
             return None;
         }
         let cmd = self.tx_fifo.pop_front()?;
@@ -406,6 +428,73 @@ impl I2cRegs {
             self.activity = false;
             self.transfer = None;
         }
+    }
+
+    /// The address that it answers to, when it is a device.
+    pub(crate) fn device(&self) -> Option<u8> {
+        let is_device = self.con & (IC_CON_MASTER_MODE | IC_CON_IC_SLAVE_DISABLE) == 0;
+        (is_device && self.wired && self.is_enabled()).then_some((self.sar & 0x7F) as u8)
+    }
+
+    /// As a device: what the controller out there has done.
+    pub(crate) fn serve(&mut self, what: I2cServed) {
+        match what {
+            I2cServed::Start => self.raw_intr_stat |= INT_START_DET,
+            I2cServed::Called { read } => {
+                self.raw_intr_stat |= INT_ACTIVITY;
+                if self.served.is_some() {
+                    self.raw_intr_stat |= INT_RESTART_DET;
+                }
+                (self.served, self.is_first, self.activity) = (Some(read), true, true);
+                self.asked = false;
+                if read && !self.tx_fifo.is_empty() {
+                    // Bytes of an earlier transfer are not for this one.
+                    self.tx_fifo.clear();
+                    self.raw_intr_stat |= INT_TX_ABRT;
+                    self.tx_abrt_source |= ABRT_SLVFLUSH_TXFIFO;
+                }
+            }
+            I2cServed::Ended => self.raw_intr_stat |= INT_RX_DONE,
+            I2cServed::Stop => {
+                if self.served.take().is_some() || self.con & IC_CON_STOP_DET_IFADDRESSED == 0 {
+                    self.raw_intr_stat |= INT_STOP_DET;
+                }
+                self.activity = false;
+            }
+        }
+    }
+
+    /// As a device: a byte has come. `false` while it has no room and holds
+    /// the clock for that.
+    pub(crate) fn served_byte(&mut self, byte: u8) -> bool {
+        if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+            let first = if std::mem::take(&mut self.is_first) {
+                FIRST_DATA_BYTE
+            } else {
+                0
+            };
+            self.rx_fifo.push_back(u32::from(byte) | first);
+            if self.rx_fifo.len() > self.rx_tl as usize {
+                self.raw_intr_stat |= INT_RX_FULL;
+            }
+            return true;
+        }
+        if self.con & IC_CON_RX_FIFO_FULL_HLD_CTRL != 0 {
+            return false;
+        }
+        self.raw_intr_stat |= INT_RX_OVER;
+        true
+    }
+
+    /// As a device: the next byte for the controller out there, which waits
+    /// until the firmware gives one.
+    pub(crate) fn byte_to_serve(&mut self) -> Option<u8> {
+        let byte = self.tx_fifo.pop_front();
+        // It is asked once for each.
+        if !std::mem::replace(&mut self.asked, byte.is_none()) && byte.is_none() {
+            self.raw_intr_stat |= INT_RD_REQ;
+        }
+        byte.map(|byte| byte as u8)
     }
 
     /// How many bits it puts on the wires in a second, 0 if it is off.
@@ -588,6 +677,7 @@ impl I2cRegs {
                     self.activity = false;
                     self.transfer = None;
                     self.order = None;
+                    self.served = None;
                 }
             }
             IC_SDA_HOLD => {

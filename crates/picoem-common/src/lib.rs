@@ -32,7 +32,7 @@ pub use self::fifo::Fifo;
 pub use self::i2c::I2cDevice;
 pub use self::usb::{UsbCtrl, UsbDevice, UsbHost, UsbPacket, UsbPlug, UsbReply};
 pub use self::uart::{UartFrame, uart_pins};
-pub use self::wires::{AdcHost, I2cOrder, I2cReply, SpiFrame, SpiPins, i2c_pins, spi_pins};
+pub use self::wires::{AdcHost, I2cOrder, I2cReply, I2cServed, SpiFrame, SpiPins, i2c_pins, spi_pins};
 pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE};
 pub use self::pacer::Pacer;
 pub use self::pacer::{PacerSnapshot, PacerStats};

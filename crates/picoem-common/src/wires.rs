@@ -33,6 +33,19 @@ pub enum I2cReply {
     Lost,
 }
 
+/// What a controller out there does to an I2C of ours that is the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cServed {
+    /// A start, or a repeated one, for whomever.
+    Start,
+    /// It has called our address, which is acknowledged.
+    Called { read: bool },
+    /// It does not want another byte: the last one it read.
+    Ended,
+    /// A stop, for whomever.
+    Stop,
+}
+
 /// How an SPI puts a word on the wires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpiFrame {

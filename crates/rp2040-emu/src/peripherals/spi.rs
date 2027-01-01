@@ -88,6 +88,8 @@ pub const SSPPCELLID3: u32 = 0xFFC;
 // --- SSPCR1 bits ------------------------------------------------------
 const SSPCR1_LBM: u32 = 1 << 0;
 const SSPCR1_SSE: u32 = 1 << 1;
+const SSPCR1_MS: u32 = 1 << 2;
+const SSPCR1_SOD: u32 = 1 << 3;
 
 // --- SSPSR bits -------------------------------------------------------
 const SSPSR_TFE: u32 = 1 << 0; // TX FIFO empty
@@ -190,7 +192,7 @@ impl SpiRegs {
 
     /// The next word for the wires, once the one before is through.
     pub(crate) fn order(&mut self) -> Option<u32> {
-        if self.busy || !self.is_enabled() || self.is_loopback() {
+        if self.busy || !self.is_enabled() || self.is_loopback() || self.cr1 & SSPCR1_MS != 0 {
             return None;
         }
         let word = self.tx_fifo.pop_front()?;
@@ -208,6 +210,24 @@ impl SpiRegs {
         } else {
             self.ris |= SSP_INT_ROR;
         }
+    }
+
+    /// Whether it is a device, and then whether it may drive its output.
+    pub(crate) fn device(&self) -> Option<bool> {
+        let is_device = self.wired && self.is_enabled() && self.cr1 & SSPCR1_MS != 0;
+        is_device.then_some(self.cr1 & SSPCR1_SOD == 0)
+    }
+
+    /// As a device: the word that goes out next. It stays until `serve` takes
+    /// it; without one zeros go out.
+    pub(crate) fn word_to_serve(&self) -> u32 {
+        self.tx_fifo.front().copied().unwrap_or(0)
+    }
+
+    /// As a device: that word is on its way.
+    pub(crate) fn serve(&mut self) {
+        self.tx_fifo.pop_front();
+        self.busy = true;
     }
 
     /// How a word looks on the wires.

@@ -16,6 +16,10 @@ public release simply ships those current versions.
 
 ### Added
 
+- **I2C and SPI as devices** for a host that has the wires
+  (`i2c_device`, `i2c_serve`, `spi_device`, …): the firmware answers to an
+  address, holds the clock until it has a byte, and sends its words when a
+  controller out there clocks them.
 - **A debugger's stops** (`Emulator::stops`, `picoem_common::Stops`) in the
   serial runtime of both chips: breakpoints, single steps and cores that stand
   still.

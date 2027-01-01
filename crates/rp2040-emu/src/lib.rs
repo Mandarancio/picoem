@@ -178,7 +178,7 @@ pub use self::memory::{Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
 pub use picoem_common::Pacer;
 pub use picoem_common::{Clock, PacerSnapshot, PacerStats};
 pub use picoem_common::{I2cDevice, PinState, PwmWave, UartFrame};
-pub use picoem_common::{I2cOrder, I2cReply, SpiFrame, SpiPins};
+pub use picoem_common::{I2cOrder, I2cReply, I2cServed, SpiFrame, SpiPins};
 
 /// The boot ROM of the chip, version B2; see `NOTICE` for its licence.
 pub const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2040/bootrom-rp2040-b2.bin");
@@ -1483,6 +1483,49 @@ impl Emulator {
     /// The data and the clock pins of I2C `n`; bit `n` is GPIO `n`.
     pub fn i2c_pins(&self, n: usize) -> (u64, u64) {
         self.bus.io_bank0.i2c_pins(n)
+    }
+
+    /// The address that I2C `n` answers to, when the firmware has made it a
+    /// device. After `wire_buses`.
+    pub fn i2c_device(&mut self, n: usize) -> Option<u8> {
+        self.i2c(n).device()
+    }
+
+    /// What a controller out there has done to that device.
+    pub fn i2c_serve(&mut self, n: usize, what: I2cServed) {
+        self.stirred = true;
+        self.i2c(n).serve(what);
+    }
+
+    /// A byte for that device; `false` while it has no room and holds the
+    /// clock.
+    pub fn i2c_served_byte(&mut self, n: usize, byte: u8) -> bool {
+        self.stirred = true;
+        self.i2c(n).served_byte(byte)
+    }
+
+    /// The next byte of that device, which holds the clock until there is one.
+    pub fn i2c_byte_to_serve(&mut self, n: usize) -> Option<u8> {
+        let byte = self.i2c(n).byte_to_serve();
+        self.stirred = true;
+        byte
+    }
+
+    /// Whether the firmware has made SPI `n` a device, and then whether that
+    /// drives its output.
+    pub fn spi_device(&mut self, n: usize) -> Option<bool> {
+        self.spi(n).device()
+    }
+
+    /// The word that goes out of that device next.
+    pub fn spi_word_to_serve(&mut self, n: usize) -> u32 {
+        self.spi(n).word_to_serve()
+    }
+
+    /// That word is on its way; its end is told with [`Self::spi_done`].
+    pub fn spi_serve(&mut self, n: usize) {
+        self.stirred = true;
+        self.spi(n).serve();
     }
 
     /// The next word of SPI `n` for the wires, once the one before is through.
