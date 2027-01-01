@@ -224,6 +224,8 @@ pub struct Emulator {
     pub clock: Clock,
     /// Cycles advanced per call to [`Self::step`].
     pub step_quantum: u32,
+    /// Where a debugger has the cores stop. Only the serial runtime heeds it.
+    pub stops: picoem_common::Stops,
     /// The host has changed an input since the last step.
     stirred: bool,
     /// The clock runs on while both cores wait: [`Self::step_to`].
@@ -693,11 +695,15 @@ impl Emulator {
         // shared register).
         let mut c0_total: u64 = 0;
         let mut c1_total: u64 = 0;
+        let stops = self.stops.is_set();
 
         while self.clock.cycles < target
             && (!self.cores[0].is_halted() || !self.cores[1].is_halted())
         {
-            let c0 = if !self.cores[0].is_halted() && !self.bus.wfe_waiting[0] {
+            let c0 = if !self.cores[0].is_halted()
+                && !self.bus.wfe_waiting[0]
+                && (!stops || self.stops.lets(0, self.cores[0].regs.pc()))
+            {
                 self.bus.set_active_core(0);
                 let c = self.cores[0].step(&mut self.bus) as u64;
                 // Drain decode-cache invalidations recorded by writes
@@ -708,18 +714,23 @@ impl Emulator {
                 // (commit 0c31479, lib.rs §lookup-and-drain).
                 Self::drain_cache_invalidations(&mut self.bus, &mut self.cores);
                 self.maybe_wake_core1(0);
+                self.stops.did(0);
                 c
             } else {
                 0
             };
 
-            let c1 = if !self.cores[1].is_halted() && !self.bus.wfe_waiting[1] {
+            let c1 = if !self.cores[1].is_halted()
+                && !self.bus.wfe_waiting[1]
+                && (!stops || self.stops.lets(1, self.cores[1].regs.pc()))
+            {
                 self.bus.set_active_core(1);
                 self.bus.begin_core1_step();
                 let c = self.cores[1].step(&mut self.bus) as u64;
                 Self::drain_cache_invalidations(&mut self.bus, &mut self.cores);
                 self.bus.end_core1_step();
                 self.maybe_wake_core1(1);
+                self.stops.did(1);
                 c
             } else {
                 // Still clear any leftover bank-tracking state so the
@@ -1100,6 +1111,7 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            stops: Default::default(),
             stirred: false,
             clock_runs: false,
             pio_tick_count: self.pio_tick_count,
@@ -1531,6 +1543,9 @@ impl Emulator {
                 .min(1 << 24) as u32;
             self.step_quantum = clocks.max(usual);
         }
+        if self.stops.step.is_some() && !self.is_asleep() {
+            self.step_quantum = 1;
+        }
         self.clock_runs = true;
         let done = self.step();
         self.clock_runs = false;
@@ -1725,6 +1740,7 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            stops: Default::default(),
             stirred: false,
             clock_runs: false,
             pio_tick_count: 0,
@@ -2609,5 +2625,42 @@ mod stage5_lib_residue {
         let _ = emu.step().unwrap();
         // No exact assertion — accessor evaluates the idx==1 arm.
         let _ = emu.core_cycles(1);
+    }
+
+    /// A core stops before the instruction that a debugger has chosen, and
+    /// goes on when it is let go, one instruction or more.
+    #[test]
+    fn a_debugger_stops_a_core() {
+        let mut emu = Emulator::new(Config::default());
+        // `adds r0, #1` four times, and back.
+        for (at, word) in [(0x2000_0000, 0x3001_3001), (0x2000_0004, 0x3001_3001), (0x2000_0008, 0xE7FA_E7FA)] {
+            emu.poke(at, word);
+        }
+        for id in 0..2 {
+            let core = emu.core_mut(id);
+            core.wake();
+            core.regs.r[0] = 0;
+            core.regs.r[15] = 0x2000_0000;
+        }
+        let run = |emu: &mut Emulator| {
+            (0..50).for_each(|_| {
+                let limit = emu.cycles() + 1000;
+                emu.step_to(limit).unwrap();
+            });
+            let regs = &emu.core(0).regs;
+            let at = (regs.pc(), regs.r[0]);
+            (emu.stops.hit.take(), at)
+        };
+        emu.stops.at = vec![0x2000_0006];
+        assert_eq!(run(&mut emu), (Some(0), (0x2000_0006, 3)));
+        emu.stops.at.clear();
+        emu.stops.step = Some(0);
+        emu.stops.frozen = [false, true];
+        let still = emu.core(1).regs.r[0];
+        assert_eq!(run(&mut emu), (Some(0), (0x2000_0008, 4)));
+        assert_eq!(emu.core(1).regs.r[0], still);
+        emu.stops = Default::default();
+        let (hit, (_, count)) = run(&mut emu);
+        assert!(hit.is_none() && count > 50 && emu.core(1).regs.r[0] > 50);
     }
 }

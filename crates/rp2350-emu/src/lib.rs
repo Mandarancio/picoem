@@ -347,6 +347,8 @@ pub struct Emulator {
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
     pub step_quantum: u32,
+    /// Where a debugger has the cores stop. Only the serial runtime heeds it.
+    pub stops: picoem_common::Stops,
     /// The host has changed an input since the last step.
     stirred: bool,
     /// An SD card at the pins of a PIO block, see [`Self::attach_sd_pins`].
@@ -798,6 +800,9 @@ impl Emulator {
                 .min(1 << 24) as u32;
             self.step_quantum = clocks.max(usual);
         }
+        if self.stops.step.is_some() && !self.is_asleep() {
+            self.step_quantum = 1;
+        }
         let done = self.step();
         self.step_quantum = usual;
         // The pins are put together before the PWM counts.
@@ -952,7 +957,7 @@ impl Emulator {
         self.bus.update_gpio();
 
         match &mut self.cores {
-            Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
+            Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target, &mut self.stops),
             Cores::RiscV(cs) => step_pair_riscv(cs, &mut self.bus, target),
         }
 
@@ -1222,6 +1227,7 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            stops: Default::default(),
             stirred: false,
             sd_at_pins: None,
             execution_model: ExecutionModel::Serial,
@@ -1649,7 +1655,8 @@ impl Emulator {
 /// indirection is needed. `update_latest_cycles` publishes the core's
 /// cycle counter into its PPB so DWT_CYCCNT reads/writes land on a fresh
 /// value — staleness is bounded by one instruction.
-fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
+fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64, stops: &mut picoem_common::Stops) {
+    let is_set = stops.is_set();
     for core_id in 0..2 {
         // Quantum-boundary IRQ merge: peripherals in `tick_peripherals`
         // at the previous quantum raised IRQs via `assert_irq_*`.
@@ -1664,6 +1671,7 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
         while !cs[core_id].is_halted()
             && !cs[core_id].is_wfe_waiting()
             && cs[core_id].cycles < target
+            && (!is_set || stops.lets(core_id, cs[core_id].regs.pc()))
         {
             // Publish the core's cycle count into its PPB before each
             // instruction so DWT_CYCCNT reads/writes land on a fresh
@@ -1674,6 +1682,7 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
                 qmi.cycle = cyc;
             }
             cs[core_id].step(bus);
+            stops.did(core_id);
 
             // (c) Drain per-instruction cache-invalidation queue into
             // the core that just ran. Phase 3 follow-up #10 — the
@@ -1860,6 +1869,7 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            stops: Default::default(),
             stirred: false,
             sd_at_pins: None,
             execution_model: self.execution,
@@ -3087,5 +3097,42 @@ mod stage8_lib_residue {
         let emu = Emulator::new(Config::default());
         let _ = emu.core_counters(0);
         let _ = emu.core_counters(1);
+    }
+
+    /// A core stops before the instruction that a debugger has chosen, and
+    /// goes on when it is let go, one instruction or more.
+    #[test]
+    fn a_debugger_stops_a_core() {
+        let mut emu = Emulator::new(Config::default());
+        // `adds r0, #1` four times, and back.
+        for (at, word) in [(0x2000_0000, 0x3001_3001), (0x2000_0004, 0x3001_3001), (0x2000_0008, 0xE7FA_E7FA)] {
+            emu.poke(at, word);
+        }
+        for id in 0..2 {
+            let core = emu.core_mut(id);
+            core.wake();
+            core.regs.r[0] = 0;
+            core.regs.r[15] = 0x2000_0000;
+        }
+        let run = |emu: &mut Emulator| {
+            (0..50).for_each(|_| {
+                let limit = emu.cycles() + 1000;
+                emu.step_to(limit).unwrap();
+            });
+            let regs = &emu.core(0).regs;
+            let at = (regs.pc(), regs.r[0]);
+            (emu.stops.hit.take(), at)
+        };
+        emu.stops.at = vec![0x2000_0006];
+        assert_eq!(run(&mut emu), (Some(0), (0x2000_0006, 3)));
+        emu.stops.at.clear();
+        emu.stops.step = Some(0);
+        emu.stops.frozen = [false, true];
+        let still = emu.core(1).regs.r[0];
+        assert_eq!(run(&mut emu), (Some(0), (0x2000_0008, 4)));
+        assert_eq!(emu.core(1).regs.r[0], still);
+        emu.stops = Default::default();
+        let (hit, (_, count)) = run(&mut emu);
+        assert!(hit.is_none() && count > 50 && emu.core(1).regs.r[0] > 50);
     }
 }

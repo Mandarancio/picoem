@@ -16,6 +16,9 @@ public release simply ships those current versions.
 
 ### Added
 
+- **A debugger's stops** (`Emulator::stops`, `picoem_common::Stops`) in the
+  serial runtime of both chips: breakpoints, single steps and cores that stand
+  still.
 - **`rp2350-emu` UART receive side** (`Emulator::uart_arrive`,
   `uart_on_the_line`, `uart_baud`): bytes that come at the baud rate, the
   receive and timeout interrupts, overruns. `rp2350-run` has a program at a TCP
